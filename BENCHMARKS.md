@@ -1,4 +1,4 @@
-# Cyberminer v0.3.0 技术说明与实测 / Technical Notes & Measurements
+# Cyberminer v0.3.1 技术说明与实测 / Technical Notes & Measurements
 
 *本文件面向开发者、复测者与 Agent，集中记录完整参数、测量口径、内核实现细节与离线证明验收；日常使用见根目录 [`README.md`](README.md)。*
 

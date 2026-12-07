@@ -1,4 +1,4 @@
-# Cyberminer v0.3.0
+# Cyberminer v0.3.1
 
 开源 Pearl V4 FP8 矿工 · **0% 开发费 · MIT 许可**  
 Open-source Pearl V4 FP8 miner · **0% developer fee · MIT licensed**
@@ -60,6 +60,8 @@ python3 -B fp8miner.py pool --preset eco \
   --url stratum+tcp://<pool-host>:<port> \
   --wallet <YOUR_ADDRESS> --worker rig1 --pass x
 ```
+
+*全尺寸 `eco` 单题 ~37.1 s（194 s 目标出块下理论 stale ~17.4%，有效约 82.6 TH/s）；连池降低 stale 可用短题 `--preset testnet2-eco`（131,072×147,456×6,144，单题 ~1.20 s，98.8 TH/s，理论 stale ~0.6%，有效约 98.2 TH/s）。*
 
 **Solo 挖矿 / Local Gateway**（本地官方网关 Unix socket）：
 

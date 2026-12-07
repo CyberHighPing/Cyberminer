@@ -1,5 +1,5 @@
 {
-  "release_version": "v0.3.0",
+  "release_version": "v0.3.1",
   "network": "Pearl testnet2",
   "certificate_version": 4,
   "pinned_pearl_commit": "11956cb9c42a1b22ba6301a724b6dace9a1384fd",
