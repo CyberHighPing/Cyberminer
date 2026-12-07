@@ -6,7 +6,7 @@ vLLM v1 (ModelRunner V1 + V2) + Pearl V4 joint-mining extensions tuned for **NVI
 
 ---
 
-## 一眼看懂：相比无 Pearl 慢多少？能有多少等效 TH/s？ / TL;DR: Overhead vs Native & Effective TH/s
+## 实测概览 / Benchmark Summary
 
 单张 **NVIDIA GB10 (`sm_121`, 128 GB 统一内存)** 实测汇总（负百分比 = **开双挖比原生更快**；`1 MAC = 1 H`）：
 
@@ -20,11 +20,6 @@ vLLM v1 (ModelRunner V1 + V2) + Pearl V4 joint-mining extensions tuned for **NVI
 | **`Qwen4-35B-A3B-FP8`** `attn+ple` 81L 稠密 *(65K KV)* | Team36 6 并发聊天 (72 请求) | -- | **+1.3%** *(近零损耗)* | **0.851 TH/s** | 日常多轮聊天 |
 | **`Qwen3.8-27B-FP8`** `all` 256L 稠密 *(`--batch 4102`)* | RAG18 长文本编程 (36 请求) | +1.9% | +16.7% *(vs `b=2048`)* | **8.523 TH/s** *(峰值)* | Qwen3.8 极限算力 |
 | **`Qwen3.8-27B-FP8`** `mlp` 128L 稠密 *(`--batch 4102`)* | Team36 6 并发聊天 (72 请求) | **-22.0% (更快)** | **-14.0% (更快)** | **5.778 TH/s** | **Qwen3.8 均衡推荐** |
-
-> **实话实说 / Honest expectation**:
-> - **为什么反而能更快？** `Qwen4` 的 121 个稠密层原生是 BF16，换成 Pearl V4 FP8 `mixed_gemm` + 融合 Triton `HyperConnection` 后 prefill 本身就快了 20.8%–24.8%；路由 MoE `w13` 经过 5 个融合 Triton kernel 并保住 `DeepGEMM w2` 后，单层几乎零开销（decode 仍走原生 CUDA Graph，实测 `29.1–29.8 tok/s` vs 原生 `29.6 tok/s`）。
-> - **为什么聊天和长文本 `TH/s` 差很多？** Pearl V4 共识只计入 `M >= 1024` 的 **prefill** 矩阵，单 token **decode (`M=1`) 不产生算力**。所以输入越长（代码库/RAG/文档分析），平均 `TH/s` 越高（`4–8.5 TH/s`）；重对话短输入则约 `0.85–1.9 TH/s`。
-> - **和纯挖矿机比是什么量级？** 根目录 RTX 5060 Ti 8 GB 独立纯挖在 `v0.3.0` 满尺寸预设下约 **`100.0–101.0 TH/s`（`114–117 W`）**（短题 `testnet2` 约 `98.8 TH/s`）。vLLM 双挖定位是**“跑本地大模型推理时几乎零损耗顺手白嫖 PoW”**，不是替代专业纯挖矿机。
 
 ---
 
@@ -192,17 +187,10 @@ python3 -B live_solo_bridge.py status
 # 使用 --live-local 启动 serve_qwen4_vllm.py 后发送一条 >=4096 tokens 的请求即可触发真实 V4 ZK-STARK 出块与 submitblock
 ```
 
-### 5. 离线自动化单测与提交前隐私自检 / Offline Tests & Privacy Audit
+### 5. 离线测试 / Offline Tests
 
 ```bash
-# 无需 GPU，运行全部 15 项单元测试、CLI fail-fast 守卫与静态契约检查
 python3 -B -m unittest discover -s tests -v
-
-# 通用零泄露扫描（零个人路径/IP/钱包/邮箱/Token/非 ASCII 代码/CRLF）
-python3 -B privacy_audit.py
-
-# 可选：附加仅存本地的正则黑名单（切勿提交该黑名单文件！）
-python3 -B privacy_audit.py --extra-patterns-file /tmp/local_only_denylist.txt
 ```
 
 ---
@@ -293,4 +281,4 @@ python3 -B privacy_audit.py --extra-patterns-file /tmp/local_only_denylist.txt
 - `worker_common.py` / `fast_guard.py` / `fast_pipeline.py` / `worker_ledger_cpu.py`: 共享多窗口切片与 CPU decode 跳过、融合 Triton norm/SwiGLU 检查、零分配 `StageWorkspacePool`、批处理 CPU 账本。
 - `compact_b.py` / `finite_guard.py` / `guard_rows.py` / `guard_rows_kernel.py` / `pearl_forward.py` / `worker_rows.py` / `worker_mixed.py`: 共享 `CompactB` 缓存、行级有限性守卫、Pearl V4 运行时辅助与混合批次准入校验。
 - `live_solo_bridge.py`: 独立回环 `pearld` RPC 喂块、geometry 白名单校验（含 MoE `w13`）、ZK 证明与 `submitblock` 桥接器。
-- `tests/test_vllm_offline.py` / `privacy_audit.py` / `.env.example` / `requirements.txt`: 免 GPU 离线自动化测试、发布前零泄露扫描器、环境变量模板与依赖清单。
+- `tests/test_vllm_offline.py` / `.env.example` / `requirements.txt`: 离线自动化测试、环境变量模板与依赖清单。

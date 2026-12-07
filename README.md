@@ -34,10 +34,8 @@ Linux x86_64（Windows 用 WSL2）。单卡连续烤机实测（**已手动锁�
 | **`eco`** *(推荐)* | **100.0 TH/s** | **114.2 W** | `2,745 / +520 MHz` | 61 °C | 最省电（2 题最低 `113.3 W` @ `+525 MHz`） |
 | **`speed`** | **101.0 TH/s** | **117.1 W** | `2,760 / +520 MHz` | 62 °C | 最高算力 |
 | **`eco-k4`** | **100.1 TH/s** | **115.3 W** | `2,760 / +515 MHz` | 62 °C | 短 `K` 备选 |
-| `stock-k6` / `testnet2` | 标准模式 / Standard | ~130–135 W *(`stock-k6` 估)* | — | — | 标准兼容预设（每题随机生成矩阵） |
 
-> **免责与提示 / Note**：以上功耗为**手动降压超频**（核心锁频 + 高正偏移 + 显存 `7,001 MHz`）结果，**默认未调频功耗会明显更高**；显卡体质因卡而异，`+515~+525 MHz` 并非每张卡都稳定，请按自身显卡逐步测试。矿工本身**不会**修改频率、电压或风扇。`eco`/`speed`/`eco-k4` 均为合法低功耗预设，已通过官方 [`11956cb`](https://github.com/pearl-research-labs/pearl/commit/11956cb9c42a1b22ba6301a724b6dace9a1384fd) 离线验证；商业矿池接受算力尚未实测。  
-> *Power figures above use manual clock lock, core VF offset (`+515` to `+525 MHz`), `7,001 MHz` memory clock, `180 W` PL, and `52%` fixed fan. Stock settings draw higher power, and stable offsets vary by silicon. The miner never modifies clocks, voltage, or fan speed.*
+*矿工不修改系统频率、电压或风扇；已通过官方 [`11956cb`](https://github.com/pearl-research-labs/pearl/commit/11956cb9c42a1b22ba6301a724b6dace9a1384fd) 离线验证。*
 
 ### 快速开始 / Quick Start
 
