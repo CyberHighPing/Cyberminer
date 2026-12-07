@@ -30,7 +30,8 @@
 - **SM120a 持久宽票核**：12-warp (384 线程) warp-specialized 内核（`setmaxnreg 232/32`、`src/wide_tickets_sm120.cuh`），无 bank 冲突共享内存转置尾声与 10/12 分块内联重叠；`s3-zb` 采用旋转 K 循环 + 零 beta 首步消除全部 97 条 `CS2R` 零初始化指令。
 - **低开销承诺与准备**：`src/analytic_fast.cuh` 提供融合 6 层 Merkle 承诺与常量缓存行准备（单题开销 `~58–70 ms` / `< 0.20%`）。
 - **256-bit 种子绑定的周期低功耗操作数 (`eco-k6` / `eco-k4`)**：将每题独立的 32 字节 `plan.seed` 映射为 `A`/`B` 双方 `col 192..447`（`±4`）上的保范数符号翻转，保持 `L2` 范数、`peak=122`、`col 0..191` 累加器锚点与 `A·B` 逐对符号抵消完全不变；即使网关或矿池在整块期间持续下发同一个 76 字节 `proposed_header`（无 extranonce），每次尝试仍生成完全独立的 `(H_A, H_B, seed_a, seed_b)` 与票面空间，无需同 header 空转等待，多卡/多矿工也不撞车（`getMiningInfo` 断线自动重连一次，`submitPlainProof` 严格只发一次）。若需传统每元素随机 XOF，仍可选用 `stock-k6` / `testnet2`。
-- **纯 CPU `.cut` 检查点开叶**：`testnet2` 与全部 `16×96` 预设在 `mine` 模式下默认开启 `PEARL_PROOF_CHECKPOINTS=1`（可设 `0` 关闭），生成 `PlainProofV4`（`0.56–0.84 MiB`，上限 `4 MiB`）仅需 **`23–40 ms`** 且零显存占用。
+- **纯 CPU `.cut` 检查点开叶**：`testnet2` 与全部 `16×96` 预设在 `mine` / `pool` 模式下默认开启 `PEARL_PROOF_CHECKPOINTS=1`（可设 `0` 关闭），生成 `PlainProofV4`（`0.56–0.84 MiB`，上限 `4 MiB`）仅需 **`23–40 ms`** 且零显存占用。
+- **轻量 Stratum V4 矿池客户端 (`stratum_miner.py`)**：纯 Python 标准库实现（`fp8miner.py pool`），支持 `stratum+tcp://` / `stratum+ssl://` 及 `--proxy`（`http://`、`socks5://`、`socks5h://`），按矿池下发 `target` / `share_bits` 筛票（保持 76 字节区块头原样不改），后台监听 `mining.notify`（仅在高度或 `prev_hash` 切换时丢弃在途题，同高度 `job_id` 刷新不丢单），单题多 share 逐一纯 CPU `.cut` 开叶提交，默认 `gzip` 压缩（`eco-k6` / `eco-k4` 证明 `~878 KB -> ~8.3 KB` / `~586 KB -> ~6.9 KB`，可用 `--no-gzip` 关闭），断线指数退避重连且不重发未确认提交。
 - **静态运行库构建**：`build.sh` 支持 `PEARL_STATIC_CXX=1` 静态链接 `libstdc++` / `libgcc`（CUDA Runtime 默认静态链接）。
 
 ### 内核资源占用 / `cuobjdump` (`w=96`)

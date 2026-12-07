@@ -28,6 +28,7 @@
 !/native_scan.py
 !/requirements.txt
 !/sparse_tickets.py
+!/stratum_miner.py
 !/src/analytic_fast.cuh
 !/src/checkpoint_open.hpp
 !/src/coalesced_fold.cuh
@@ -90,6 +91,7 @@
 !/tests/test_hashrate.py
 !/tests/test_offline.py
 !/tests/test_proof_profile.py
+!/tests/test_stratum.py
 !/vllm/
 !/vllm/.env.example
 !/vllm/README.md

@@ -53,7 +53,15 @@ python3 -B fp8miner.py bench --quick
 python3 -B fp8miner.py bench --preset eco --jobs 2
 ```
 
-**Testnet2 Solo 挖矿**（当前支持本地官方网关 Unix socket；Stratum 矿池协议计划在后续版本支持 / *Stratum pool support planned*）：
+**矿池挖矿 / Stratum V4 Pool**（默认 `gzip` 压缩证明 ~100×，无需本地 `pearl_mining` 扩展；支持 `stratum+tcp://`、`stratum+ssl://` 与可选 `--proxy`）：
+
+```sh
+python3 -B fp8miner.py pool --preset eco \
+  --url stratum+tcp://<pool-host>:<port> \
+  --wallet <YOUR_ADDRESS> --worker rig1 --pass x
+```
+
+**Solo 挖矿 / Local Gateway**（本地官方网关 Unix socket）：
 
 ```sh
 python3 -B fp8miner.py mine --preset eco \

@@ -50,7 +50,10 @@ def make_params(meta):
         prev = ancestor[4:36]
     ha, hb, sa, sb = (_hex(meta[x],32,x) for x in ("hash_a","hash_b","seed_a","seed_b"))
     key = jackpot_key(sa)
-    bound = difficulty_bound(nbits,h,w,k)
+    if "share_bound_hex" in meta:
+        bound = int.from_bytes(_hex(meta["share_bound_hex"], 32, "share bound"), "little")
+    else:
+        bound = difficulty_bound(nbits,h,w,k)
     if not bound:
         raise ValueError("job has a zero difficulty bound")
     tag = hashlib.sha256(b"pearl/v4/sparse-job/v1\0" + bytes.fromhex(PIN)

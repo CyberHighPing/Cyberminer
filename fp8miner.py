@@ -39,7 +39,20 @@ def arguments(argv=None):
     mine.add_argument("--native-dir", type=Path, help="directory containing the official pearl_mining extension")
     mine.add_argument("--attempts", type=int, default=0, help="maximum jobs, or zero to continue")
     mine.add_argument("--ancestor-depth", type=int, choices=range(1,5), default=1)
-    for command, default in ((bench, None), (mine, "testnet2")):
+    pool = commands.add_parser("pool", help="mine and submit shares to a Pearl V4 Stratum pool")
+    pool.add_argument("--url", required=True, help="pool URL (stratum+tcp://host:port or stratum+ssl://host:port)")
+    pool.add_argument("--wallet", required=True, help="payout address or pool username")
+    pool.add_argument("--worker", default="w1", help="worker name (default: w1)")
+    pool.add_argument("--pass", dest="password", default="x", help="pool password, e.g. x or d=<diff> (default: x)")
+    pool.add_argument("--agent", default="", help="optional client agent string sent in mining.authorize")
+    pool.add_argument("--proxy", default=None, help="optional http://, socks5://, or socks5h:// proxy URL")
+    pool.add_argument("--no-gzip", action="store_true", help="send uncompressed base64 PlainProofV4 instead of gzip")
+    pool.add_argument("--work-dir", type=Path, default=None, help="optional directory for temporary per-scan files")
+    pool.add_argument("--native-dir", type=Path, help="optional official pearl_mining directory for local pre-check")
+    pool.add_argument("--attempts", type=int, default=0, help="maximum scans, or zero to continue")
+    pool.add_argument("--max-shares", type=int, default=0, help="stop after N accepted shares, or zero to continue")
+    pool.add_argument("--ancestor-depth", type=int, choices=range(1,5), default=1)
+    for command, default in ((bench, None), (mine, "testnet2"), (pool, None)):
         command.add_argument("--no-status", action="store_true", help="hide the live rate lines on stderr")
         command.add_argument("--preset", choices=GEOMETRIES, default=default,
                              help=f"eco/speed/stock-k6 use 1024000x589824x6144 (16x96); "
@@ -54,8 +67,8 @@ def arguments(argv=None):
     args = parser.parse_args(argv)
     args.automatic_preset = args.preset is None
     if args.automatic_preset:
-        args.preset = "throughput"  # resolved against the visible device before starting work
-    default_checkpoints = "1" if args.command == "mine" and args.preset in ("testnet2", *WIDE_PRESETS) else "0"
+        args.preset = "eco" if args.command == "pool" else "throughput"  # resolved against the visible device
+    default_checkpoints = "1" if args.command == "pool" or (args.command == "mine" and args.preset in ("testnet2", *WIDE_PRESETS)) else "0"
     args.proof_checkpoints = os.environ.get(CHECKPOINT_SETTING, default_checkpoints)
     if args.proof_checkpoints not in ("0", "1"):
         parser.error("expected 0 or 1 for the Merkle checkpoint setting")
@@ -64,8 +77,12 @@ def arguments(argv=None):
     args.tile = f"{h}x{w}"
     if args.command=="bench" and args.jobs<1:
         parser.error("--jobs must be positive")
-    if args.command=="mine" and args.attempts<0:
+    if args.command in ("mine", "pool") and args.attempts<0:
         parser.error("--attempts must be nonnegative")
+    if args.command=="pool":
+        if args.max_shares<0:
+            parser.error("--max-shares must be nonnegative")
+        args.rpc_timeout = 20.0
     return args
 
 
@@ -143,7 +160,7 @@ def main(argv=None):
     args = arguments(argv)
     if not args.scanner.is_file():
         raise FileNotFoundError("build/pearl-fp8-scan is missing. Run bash build.sh first.")
-    if args.command=="mine" and not args.gpu_prover.is_file():
+    if args.command in ("mine", "pool") and not args.gpu_prover.is_file():
         raise FileNotFoundError("build/pearl-fp8-open is missing. Run bash build.sh first.")
     resolve_device_preset(args)
     status = nullcontext(None) if args.no_status else RateDisplay(benchmark=args.command=="bench")
@@ -151,6 +168,9 @@ def main(argv=None):
         if args.command=="bench":
             print(json.dumps(benchmark(args)), flush=True)
             return 0
+        if args.command=="pool":
+            from stratum_miner import connect as pool_connect
+            return pool_connect(args)
         from gateway_miner import connect
         return connect(args)
 

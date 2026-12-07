@@ -92,12 +92,15 @@ class Plan:
     seed: bytes
     header: bytes
     ancestors: tuple
+    share_target: int | None = None
 
     def __post_init__(self):
         if len(self.dims)!=5 or any(type(n) is not int or not 0<n<1<<32 for n in self.dims):
             raise ValueError("dimensions must be five positive uint32s")
         geometry(*self.dims)
         check_headers(self.header, self.ancestors)
+        if self.share_target is not None and (type(self.share_target) is not int or not 0 < self.share_target < (1 << 256)):
+            raise ValueError("share_target must be a positive 256-bit integer")
         if len(self.seed)!=32 or not self.bound:
             raise ValueError("need a 32-byte fresh operand seed and positive difficulty bound")
         if sparse.PIN!=PIN:
@@ -109,6 +112,8 @@ class Plan:
     @property
     def bound(self):
         _,_,k,h,w=self.dims
+        if self.share_target is not None:
+            return min((1 << 256) - 1, self.share_target * min((1 << 32) - 1, h * w * k))
         return difficulty_bound(self.nbits,h,w,k)
 
     @property
@@ -144,10 +149,13 @@ class Plan:
 
     def meta(self, roots):
         ha,hb,sa,sb=roots
-        return dict(pin=PIN,cert_version=4,generator=GENERATOR,source="native dense control",seed_hex=self.seed.hex(),
-                    **dict(zip(("m","n","k","h","w"),self.dims,strict=True)),nbits=self.nbits,
-                    proposed_header_hex=self.header.hex(),ancestor_headers_hex=[v.hex() for v in self.ancestors],
-                    hash_a=ha.hex(),hash_b=hb.hex(),seed_a=sa.hex(),seed_b=sb.hex())
+        info=dict(pin=PIN,cert_version=4,generator=GENERATOR,source="native dense control",seed_hex=self.seed.hex(),
+                  **dict(zip(("m","n","k","h","w"),self.dims,strict=True)),nbits=self.nbits,
+                  proposed_header_hex=self.header.hex(),ancestor_headers_hex=[v.hex() for v in self.ancestors],
+                  hash_a=ha.hex(),hash_b=hb.hex(),seed_a=sa.hex(),seed_b=sb.hex())
+        if self.share_target is not None:
+            info["share_bound_hex"] = self.bound.to_bytes(32, "little").hex()
+        return info
 
 
 def read_control(path):

@@ -15,7 +15,7 @@ MEMBERS = sorted(PROGRAMS | {
     "licenses/CUTLASS.txt", "licenses/NVIDIA-CUDA.txt", "licenses/Pearl.txt",
     "cuda_worker.py", "fast_prepare.py", "fp8miner.py", "gateway_miner.py", "hashrate.py",
     "gpu_proof.py", "host_math.py", "host_miner.py", "lottery.py",
-    "native_job.py", "native_scan.py", "sparse_tickets.py",
+    "native_job.py", "native_scan.py", "sparse_tickets.py", "stratum_miner.py",
 })
 
 
