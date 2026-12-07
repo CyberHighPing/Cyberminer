@@ -1,0 +1,5 @@
+# Host-side bridge / verifier dependencies (install alongside PyTorch, Triton, vLLM, and Pearl V4)
+blake3>=1.0.0
+numpy>=1.26.0
+fastapi>=0.115.0
+uvloop>=0.20.0

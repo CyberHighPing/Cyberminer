@@ -1,0 +1,214 @@
+{
+  "release_version": "v0.3.0",
+  "network": "Pearl testnet2",
+  "certificate_version": 4,
+  "pinned_pearl_commit": "11956cb9c42a1b22ba6301a724b6dace9a1384fd",
+  "metric": "Completed dense MACs / scan wall seconds / 1e12. One MAC counts once.",
+  "units": {
+    "th_s": "trillion dense MACs per second",
+    "tmac_s": "trillion dense MACs per second (kernel window)",
+    "watts": "NVML sampled board power (TBP) in watts",
+    "th_per_w": "TH/s per watt (full scan / sampled TBP)",
+    "j_per_tmac": "joules per trillion dense MACs (sampled TBP / full scan)"
+  },
+  "commercial_pool_accepted_th_s": null,
+  "presets": {
+    "eco": {
+      "m": 1024000,
+      "n": 589824,
+      "k": 6144,
+      "tile_h": 16,
+      "tile_w": 96,
+      "operand_mode": "eco-k6",
+      "kernel": "s3"
+    },
+    "speed": {
+      "m": 1024000,
+      "n": 589824,
+      "k": 6144,
+      "tile_h": 16,
+      "tile_w": 96,
+      "operand_mode": "eco-k6",
+      "kernel": "s3-zb"
+    },
+    "eco-k4": {
+      "m": 1536000,
+      "n": 589824,
+      "k": 4096,
+      "tile_h": 16,
+      "tile_w": 96,
+      "operand_mode": "eco-k4",
+      "kernel": "s2"
+    },
+    "stock-k6": {
+      "m": 1024000,
+      "n": 589824,
+      "k": 6144,
+      "tile_h": 16,
+      "tile_w": 96,
+      "operand_mode": "stock",
+      "kernel": "s3"
+    },
+    "testnet2-eco": {
+      "m": 131072,
+      "n": 147456,
+      "k": 6144,
+      "tile_h": 16,
+      "tile_w": 96,
+      "operand_mode": "eco-k6",
+      "kernel": "s3"
+    },
+    "testnet2": {
+      "m": 131072,
+      "n": 131072,
+      "k": 16384,
+      "tile_h": 16,
+      "tile_w": 32,
+      "operand_mode": "stock",
+      "kernel": "legacy"
+    },
+    "throughput": {
+      "m": 1044480,
+      "n": 540672,
+      "k": 13312,
+      "tile_h": 16,
+      "tile_w": 32,
+      "operand_mode": "stock",
+      "kernel": "legacy"
+    }
+  },
+  "rtx_5060_ti_8gb_soak": {
+    "gpu": "NVIDIA GeForce RTX 5060 Ti 8 GB",
+    "conditions": {
+      "power_limit_w": 180,
+      "memory_clock_mhz": 7001,
+      "fixed_fan_pct": 52,
+      "new_xids": 0,
+      "bitexact_reference_checks_passed": "11/11"
+    },
+    "runs": [
+      {
+        "preset": "eco",
+        "operand_mode": "eco-k6",
+        "kernel": "s3",
+        "sm_mhz_median": 2745,
+        "core_offset_mhz": 520,
+        "jobs": 10,
+        "total_wall_s": 370.9933,
+        "full_scan_th_s": 100.0248,
+        "min_full_scan_th_s": 99.9196,
+        "max_full_scan_th_s": 100.2427,
+        "kernel_tmac_s": 100.2167,
+        "peak_pct_full": 98.85,
+        "peak_pct_kernel": 99.04,
+        "tbp_sampled_w": 114.2251,
+        "tbp_tail15_w": 114.6767,
+        "th_per_w": 0.875682,
+        "j_per_tmac": 1.141967,
+        "peak_temp_c": 61
+      },
+      {
+        "preset": "speed",
+        "operand_mode": "eco-k6",
+        "kernel": "s3-zb",
+        "sm_mhz_median": 2760,
+        "core_offset_mhz": 520,
+        "jobs": 5,
+        "total_wall_s": 183.7668,
+        "full_scan_th_s": 100.9663,
+        "min_full_scan_th_s": 100.9464,
+        "max_full_scan_th_s": 100.98,
+        "kernel_tmac_s": 101.1626,
+        "peak_pct_full": 99.24,
+        "peak_pct_kernel": 99.43,
+        "tbp_sampled_w": 117.0756,
+        "tbp_tail15_w": 117.5722,
+        "th_per_w": 0.862403,
+        "j_per_tmac": 1.159551,
+        "peak_temp_c": 62
+      },
+      {
+        "preset": "eco-k4",
+        "operand_mode": "eco-k4",
+        "kernel": "s2",
+        "sm_mhz_median": 2760,
+        "core_offset_mhz": 515,
+        "jobs": 2,
+        "total_wall_s": 74.1563,
+        "full_scan_th_s": 100.082,
+        "min_full_scan_th_s": 100.0757,
+        "max_full_scan_th_s": 100.0882,
+        "kernel_tmac_s": 100.2529,
+        "peak_pct_full": 98.37,
+        "peak_pct_kernel": 98.53,
+        "tbp_sampled_w": 115.3442,
+        "tbp_tail15_w": 115.7369,
+        "th_per_w": 0.867681,
+        "j_per_tmac": 1.152498,
+        "peak_temp_c": 62
+      },
+      {
+        "preset": "testnet2-eco",
+        "operand_mode": "eco-k6",
+        "kernel": "s3",
+        "sm_mhz_median": 2760,
+        "core_offset_mhz": 515,
+        "jobs": 4,
+        "total_wall_s": 4.8055,
+        "full_scan_th_s": 98.8435
+      }
+    ],
+    "separate_2job_min_power": {
+      "preset": "eco",
+      "sm_mhz": 2745,
+      "core_offset_mhz": 525,
+      "jobs": 2,
+      "full_scan_th_s": 100.05,
+      "tbp_sampled_w": 113.28,
+      "th_per_w": 0.883
+    },
+    "offline_proof_verification": [
+      {
+        "label": "eco_s3_k6",
+        "tile": 1213,
+        "proof_bytes": 877497,
+        "cpu_open_ms": 32.13,
+        "accepted": true,
+        "negative_control_rejected": true
+      },
+      {
+        "label": "speed_s3zb_k6",
+        "tile": 1781,
+        "proof_bytes": 877625,
+        "cpu_open_ms": 28.49,
+        "accepted": true,
+        "negative_control_rejected": true
+      },
+      {
+        "label": "ecok4_s2_k4",
+        "tile": 15915,
+        "proof_bytes": 586041,
+        "cpu_open_ms": 23.19,
+        "accepted": true,
+        "negative_control_rejected": true
+      },
+      {
+        "label": "stock_s3_k6",
+        "tile": 6145,
+        "proof_bytes": 877561,
+        "cpu_open_ms": 38.98,
+        "accepted": true,
+        "negative_control_rejected": true
+      },
+      {
+        "label": "legacy_stock_w32",
+        "tile": 730,
+        "proof_bytes": 1000889,
+        "cpu_open_ms": 40.15,
+        "accepted": true,
+        "negative_control_rejected": true
+      }
+    ]
+  },
+  "vllm_gb10_dual_mining_doc": "vllm/README.md"
+}
