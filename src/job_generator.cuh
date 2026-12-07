@@ -59,7 +59,13 @@ PJ_INLINE int current_ablation_mode() {
 #endif
 }
 
-PJ_INLINE signed char analytic_raw_byte(int mode, Side side, unsigned col) {
+PJ_INLINE bool analytic_seed_flip(const Digest& seed, unsigned c) {
+    if (c < 192u || c >= 448u) return false;
+    const unsigned bit = c - 192u;
+    return ((seed.words[bit >> 5] >> (bit & 31u)) & 1u) != 0u;
+}
+
+PJ_INLINE signed char analytic_raw_byte(int mode, const Digest& seed, Side side, unsigned col) {
     const bool is_k6 = (mode == 76);
     const unsigned c = is_k6 ? unsigned(col % 6144u) : unsigned(col & 4095u);
     const unsigned b = c >> 5;
@@ -68,11 +74,11 @@ PJ_INLINE signed char analytic_raw_byte(int mode, Side side, unsigned col) {
     if (c == 32u && side == Side::B) return 122;
     if (b < 6u) return 14;
     const signed char mag = (b < bulk_end) ? 4 : 14;
-    if (side == Side::A) return mag;
-    return ((c & 1u) != 0u) ? static_cast<signed char>(-mag) : mag;
+    const bool base_neg = (side == Side::B) && ((c & 1u) != 0u);
+    return (base_neg ^ analytic_seed_flip(seed, c)) ? static_cast<signed char>(-mag) : mag;
 }
 
-PJ_INLINE bool fill_ablation_block(int mode, Side side, Size index, Word* out8) {
+PJ_INLINE bool fill_ablation_block(int mode, const Digest& seed, Side side, Size index, Word* out8) {
     if (mode != 76 && mode != 68) return false;
     const bool is_k6 = (mode == 76);
     const unsigned blk = is_k6 ? unsigned(index % 192ull) : unsigned(index & 127ull);
@@ -91,6 +97,25 @@ PJ_INLINE bool fill_ablation_block(int mode, Side side, Size index, Word* out8) 
     const signed char mag = (blk < bulk_end) ? 4 : 14;
     const std::uint8_t p = static_cast<std::uint8_t>(mag);
     const std::uint8_t n = static_cast<std::uint8_t>(static_cast<signed char>(-mag));
+    if (blk < 14u) {
+        const Word flip = seed.words[blk - 6u];
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+        for (unsigned i = 0; i < 8; ++i) {
+            Word w = 0u;
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+            for (unsigned j = 0; j < 4; ++j) {
+                const bool base_neg = (side == Side::B) && ((j & 1u) != 0u);
+                const bool bit_neg = ((flip >> (4u * i + j)) & 1u) != 0u;
+                w |= Word((base_neg ^ bit_neg) ? n : p) << (8u * j);
+            }
+            out8[i] = w;
+        }
+        return true;
+    }
     const Word w = (side == Side::A) ? (Word(p) * 0x01010101u)
                  : (Word(p) | (Word(n) << 8) | (Word(p) << 16) | (Word(n) << 24));
 #ifdef __CUDACC__
@@ -203,7 +228,7 @@ PJ_INLINE Word pack_samples(Word a, Word b) {
 // One output block covers precisely 32 dense values. No generator state
 // is shared between blocks or between independent A/B labels.
 PJ_INLINE void raw_block(const Digest& seed, Side side,Size index,Word* out8) {
-    if (fill_ablation_block(current_ablation_mode(), side, index, out8)) return;
+    if (fill_ablation_block(current_ablation_mode(), seed, side, index, out8)) return;
     const Word msg[16]={detail::le4('p','e','a','r'),detail::le4('l','-','5','0'),
         detail::le4('6','0','/','d'),detail::le4('e','n','s','e'),
         detail::le4('-','x','o','f'),detail::le4('/','v','2','/'),
@@ -248,7 +273,7 @@ PJ_INLINE void raw_after_rotation(Word& a,Word& b,Word& c,Word& d,Word y) {
 }
 
 PJ_INLINE void raw_from_matching_prefix(const Digest& seed,Side side,const RawPrefix& prefix,Size counter,Word* out) {
-    if (fill_ablation_block(current_ablation_mode(), side, counter, out)) return;
+    if (fill_ablation_block(current_ablation_mode(), seed, side, counter, out)) return;
     const Word msg[16]={detail::le4('p','e','a','r'),detail::le4('l','-','5','0'),
         detail::le4('6','0','/','d'),detail::le4('e','n','s','e'),detail::le4('-','x','o','f'),
         detail::le4('/','v','2','/'),Word(static_cast<unsigned char>(side)),0,0,0,0,0,0,0,0,0};

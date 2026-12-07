@@ -17,7 +17,7 @@ import time
 from contextlib import closing, ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from cuda_worker import add_worker_options, capacity_arg, preset_operand_mode, scanner_session, scan_options, validate_stream_request
+from cuda_worker import add_worker_options, capacity_arg, scanner_session, scan_options, validate_stream_request
 from cuda_worker import add_geometry_options, add_native_options, add_scan_options
 
 
@@ -252,8 +252,6 @@ def progress(result, fast_profile):
 def run_jobs(args,rpc,miner,worker):
     attempt = 0
     queued_header = None
-    last_analytic_header = None
-    analytic = preset_operand_mode(args) != "stock"
     paused = False
     display = getattr(args, "rate_display", None)
     while args.attempts == 0 or attempt < args.attempts:
@@ -272,17 +270,13 @@ def run_jobs(args,rpc,miner,worker):
             time.sleep(args.poll_seconds)
             continue
         paused = False
-        # Periodic analytic presets depend on the proposed header (via key_a) rather than
-        # the local XOF seed, so skip repeating an identical 76-byte header template.
-        if job.header == queued_header or (analytic and job.header == last_analytic_header):
+        if job.header == queued_header:
             if display is not None:
                 display.phase("waiting for new template")
             time.sleep(args.poll_seconds)
             continue
         attempt += 1
         result = mine_once(args, rpc, miner, job, attempt, worker)
-        if analytic:
-            last_analytic_header = job.header
         print(json.dumps(progress(result,getattr(args,"fast_profile",False))), flush=True)
         if result["status"] == "gateway_queued":
             if args.attempts:

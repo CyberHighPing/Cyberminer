@@ -35,18 +35,23 @@ __device__ __constant__ Word g_row_b[2048];
 struct RowCache {
     bool valid = false;
     bool uniform = false;
+    int device = -1;
     int mode = -1;
     unsigned k = 0;
+    Digest seed{};
     Word sum = 0;
     Word peak = 0;
 };
 
-inline bool ensure_row_const(Side side, unsigned k, Word& out_sum, Word& out_peak) {
+inline bool ensure_row_const(Side side, unsigned k, const Digest& seed, Word& out_sum, Word& out_peak) {
     static RowCache cache_a{}, cache_b{};
     const int mode = pearl_jobgen::ablation_mode_host();
     if (mode == 0 || k == 0 || k > 8192u || (k % 32u) != 0u) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
     RowCache& c = (side == Side::A) ? cache_a : cache_b;
-    if (c.valid && c.mode == mode && c.k == k) {
+    if (c.valid && c.device == dev && c.mode == mode && c.k == k &&
+        std::memcmp(&c.seed, &seed, sizeof(Digest)) == 0) {
         out_sum = c.sum;
         out_peak = c.peak;
         return c.uniform;
@@ -55,7 +60,7 @@ inline bool ensure_row_const(Side side, unsigned k, Word& out_sum, Word& out_pea
     Word row0[2048]{};
     bool ok = true;
     for (unsigned b = 0; b < nb; ++b) {
-        if (!pearl_jobgen::fill_ablation_block(mode, side, Size(b), row0 + b * 8u)) {
+        if (!pearl_jobgen::fill_ablation_block(mode, seed, side, Size(b), row0 + b * 8u)) {
             ok = false;
             break;
         }
@@ -65,7 +70,7 @@ inline bool ensure_row_const(Side side, unsigned k, Word& out_sum, Word& out_pea
         for (unsigned r = 1; r <= 3 && ok; ++r) {
             for (unsigned b = 0; b < nb; ++b) {
                 Word chk[8]{};
-                if (!pearl_jobgen::fill_ablation_block(mode, side, Size(r) * nb + b, chk) ||
+                if (!pearl_jobgen::fill_ablation_block(mode, seed, side, Size(r) * nb + b, chk) ||
                     std::memcmp(chk, row0 + b * 8u, 32) != 0) {
                     ok = false;
                     break;
@@ -77,7 +82,7 @@ inline bool ensure_row_const(Side side, unsigned k, Word& out_sum, Word& out_pea
     if (ok) {
         const auto* bytes = reinterpret_cast<const Byte*>(row0);
         for (unsigned col = 0; col < k; ++col) {
-            const signed char ab = pearl_jobgen::analytic_raw_byte(mode, side, col);
+            const signed char ab = pearl_jobgen::analytic_raw_byte(mode, seed, side, col);
             if (static_cast<Byte>(ab) != bytes[col]) {
                 ok = false;
                 break;
@@ -95,8 +100,10 @@ inline bool ensure_row_const(Side side, unsigned k, Word& out_sum, Word& out_pea
         if (err != cudaSuccess) ok = false;
     }
     c.valid = true;
+    c.device = dev;
     c.mode = mode;
     c.k = k;
+    c.seed = seed;
     c.uniform = ok;
     c.sum = sum;
     c.peak = peak;
@@ -262,15 +269,15 @@ __global__ void fast_scale_leaves_l6_kernel(Digest key, Digest* __restrict__ out
     }
 }
 
-inline bool try_launch_value_leaves_l6(const pearl_jobgen::Plan& p, Side side, const Digest& key,
-                                       Digest* out_l6, pearl_prep::Row* row_params, Word* invalid,
-                                       cudaStream_t stream, cudaError_t& err) {
+inline bool try_launch_value_leaves_l6(const pearl_jobgen::Plan& p, Side side, const Digest& seed,
+                                       const Digest& key, Digest* out_l6, pearl_prep::Row* row_params,
+                                       Word* invalid, cudaStream_t stream, cudaError_t& err) {
     if (!fast_commit_enabled()) return false;
     if (p.k != 2048 && p.k != 4096 && p.k != 6144 && p.k != 8192) return false;
     if ((p.rows % 32) != 0 || p.value_chunks < 128 || (p.value_chunks % 64) != 0) return false;
     if (p.value_bytes != p.value_chunks * 1024) return false;
     Word sum = 0, peak = 0;
-    if (!ensure_row_const(side, p.k, sum, peak)) return false;
+    if (!ensure_row_const(side, p.k, seed, sum, peak)) return false;
 
     if (row_params) {
         const unsigned mblk = unsigned(std::min<Size>(288, (p.rows + 255) / 256));

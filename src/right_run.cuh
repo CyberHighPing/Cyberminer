@@ -219,7 +219,7 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
             }
             auto prepare_a=[&](int first,int rows,bool build) {
                 if(cache_ea){
-                    CUDA(left_pack::prepare_cached_analytic(128,a,rows,o.k,e_all+size_t(first)*32,scratch.ptr,meta_a+first,nullptr));
+                    CUDA(left_pack::prepare_cached_analytic(128,a,rows,o.k,job.generator_seed(),e_all+size_t(first)*32,scratch.ptr,meta_a+first,nullptr));
                 }else if(packed){
                     CUDA(left_pack::prepare(128,cache_a,a,stage_bytes,rows,o.k,first,ek,fk,job.generator_seed(),batch,
                                       cache_a?raw_a+size_t(first)*o.k:nullptr,cache_a?size_t(rows)*o.k:0,

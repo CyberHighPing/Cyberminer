@@ -322,39 +322,86 @@ class FastScanTest(unittest.TestCase):
 
     def test_analytic_row_bytes_and_cross_row_slice(self):
         import numpy as np
-        from native_job import analytic_row_bytes, analytic_slice
+        from native_job import analytic_row_bytes, analytic_slice, expected_roots
+        header, chain = synthetic_headers(0x18010000, nonce=7)
+        seed_zero = bytes(32)
+        seed_a = bytes((i * 37 + 11) & 0xff for i in range(32))
+        seed_b = bytes([seed_a[0] ^ 1, *seed_a[1:]])
         for mode, period, hi_blocks in (("eco-k6", 6144, 21), ("eco-k4", 4096, 13)):
-            ra = analytic_row_bytes(mode, b"A")
-            rb = analytic_row_bytes(mode, b"B")
-            self.assertEqual((len(ra), len(rb)), (period, period))
-            self.assertEqual((int(ra[0]), int(rb[0]), int(ra[32]), int(rb[32])), (122, 14, 14, 122))
-            self.assertTrue(np.all(ra[1:192] == 14))
-            self.assertEqual(int(np.sum(rb[192:].astype(np.int32))), 0)
+            ra0 = analytic_row_bytes(mode, b"A")
+            rb0 = analytic_row_bytes(mode, b"B")
+            self.assertTrue(np.array_equal(ra0, analytic_row_bytes(mode, b"A", seed=seed_zero)))
+            self.assertTrue(np.array_equal(rb0, analytic_row_bytes(mode, b"B", seed=seed_zero)))
+            self.assertEqual((len(ra0), len(rb0)), (period, period))
+            self.assertEqual((int(ra0[0]), int(rb0[0]), int(ra0[32]), int(rb0[32])), (122, 14, 14, 122))
+            self.assertTrue(np.all(ra0[1:192] == 14))
+            self.assertEqual(int(np.sum(rb0[192:].astype(np.int32))), 0)
             expected_l2 = 122 * 122 + (hi_blocks * 32 - 1) * 14 * 14 + (period - hi_blocks * 32) * 4 * 4
-            self.assertEqual(int(np.sum(ra.astype(np.int64) ** 2)), expected_l2)
-            self.assertEqual(int(np.sum(rb.astype(np.int64) ** 2)), expected_l2)
-            doubled = rb.tobytes() * 2
-            self.assertEqual(analytic_slice(mode, b"B", period - 17, 100), doubled[period - 17:period + 83])
+            for seed in (seed_zero, seed_a, seed_b):
+                ra = analytic_row_bytes(mode, b"A", seed=seed)
+                rb = analytic_row_bytes(mode, b"B", seed=seed)
+                self.assertTrue(np.array_equal(ra[:192], ra0[:192]))
+                self.assertTrue(np.array_equal(rb[:192], rb0[:192]))
+                self.assertTrue(np.array_equal(ra[448:], ra0[448:]))
+                self.assertTrue(np.array_equal(rb[448:], rb0[448:]))
+                self.assertEqual(int(np.sum(ra.astype(np.int64) ** 2)), expected_l2)
+                self.assertEqual(int(np.sum(rb.astype(np.int64) ** 2)), expected_l2)
+                self.assertEqual(int(np.max(np.abs(ra.astype(np.int16)))), 122)
+                self.assertEqual(int(np.max(np.abs(rb.astype(np.int16)))), 122)
+                self.assertTrue(np.array_equal(ra[192:].astype(np.int16) * rb[192:].astype(np.int16),
+                                               ra0[192:].astype(np.int16) * rb0[192:].astype(np.int16)))
+            for byte_idx in range(32):
+                flipped = bytearray(seed_zero)
+                flipped[byte_idx] = 0x80 if (byte_idx & 1) else 0x01
+                col = 192 + byte_idx * 8 + (7 if (byte_idx & 1) else 0)
+                self.assertEqual(int(analytic_row_bytes(mode, b"A", seed=bytes(flipped))[col]), -int(ra0[col]))
+                self.assertEqual(int(analytic_row_bytes(mode, b"B", seed=bytes(flipped))[col]), -int(rb0[col]))
+            with self.assertRaises(ValueError):
+                analytic_row_bytes(mode, b"A", seed=b"\x01" * 31)
+            doubled = analytic_row_bytes(mode, b"B", seed=seed_a).tobytes() * 2
+            self.assertEqual(analytic_slice(mode, b"B", period - 17, 100, seed=seed_a), doubled[period - 17:period + 83])
+            self.assertEqual(analytic_slice(mode, b"A", 190, 260, seed=seed_a),
+                             analytic_row_bytes(mode, b"A", seed=seed_a).tobytes()[190:450])
+            roots1, _ = expected_roots(Plan((16, 96, period, 16, 96), seed_a, header, tuple(chain)), operand_mode=mode)
+            roots2, _ = expected_roots(Plan((16, 96, period, 16, 96), seed_b, header, tuple(chain)), operand_mode=mode)
+            for idx in range(4):
+                self.assertNotEqual(roots1[idx], roots2[idx])
 
-    def test_analytic_gateway_skips_duplicate_header(self):
+    def test_analytic_gateway_mines_fresh_attempts_on_same_header(self):
         import gateway_miner
         h1, a1 = synthetic_headers(0x18010000, nonce=1)
         h2, a2 = synthetic_headers(0x18010000, nonce=2)
         target = 0x10000 << (8 * (0x18 - 3))
         j1 = gateway_miner.Job(h1, target, tuple(a1))
         j2 = gateway_miner.Job(h2, target, tuple(a2))
-        args = fp8miner.arguments(["mine", "--socket", "unused.sock", "--preset", "eco", "--attempts", "2"])
+        args = fp8miner.arguments(["mine", "--socket", "unused.sock", "--preset", "eco", "--attempts", "3"])
         args.poll_seconds = 0.01
         seen = []
         def fake_mine(a, rpc, miner, job, attempt, worker):
-            seen.append(job.header)
+            seen.append((attempt, job.header))
             return {"status": "no_difficulty_hit", "attempt": attempt, "tickets": 1, "hits_checked": 0}
-        with patch.object(gateway_miner.Job, "fetch", side_effect=[j1, j1, j2]), \
+        with patch.object(gateway_miner.Job, "fetch", side_effect=[j1, j1, j1]), \
                 patch.object(gateway_miner, "mine_once", side_effect=fake_mine), \
                 patch.object(gateway_miner.time, "sleep") as sleep_mock:
             rc = gateway_miner.run_jobs(args, Mock(), Mock(), None)
         self.assertEqual(rc, 2)
-        self.assertEqual(seen, [h1, h2])
+        self.assertEqual(seen, [(1, h1), (2, h1), (3, h1)])
+        sleep_mock.assert_not_called()
+
+        # Once a solution is queued for a header, continuous mode still waits for a new header.
+        args_cont = fp8miner.arguments(["mine", "--socket", "unused.sock", "--preset", "eco", "--attempts", "0"])
+        args_cont.poll_seconds = 0.01
+        seen_cont = []
+        def fake_mine_cont(a, rpc, miner, job, attempt, worker):
+            seen_cont.append((attempt, job.header))
+            return {"status": "gateway_queued" if attempt == 1 else "gateway_rpc_error",
+                    "attempt": attempt, "tickets": 1, "hits_checked": 1}
+        with patch.object(gateway_miner.Job, "fetch", side_effect=[j1, j1, j2]), \
+                patch.object(gateway_miner, "mine_once", side_effect=fake_mine_cont), \
+                patch.object(gateway_miner.time, "sleep") as sleep_mock:
+            rc = gateway_miner.run_jobs(args_cont, Mock(), Mock(), None)
+        self.assertEqual(rc, 1)
+        self.assertEqual(seen_cont, [(1, h1), (2, h2)])
         sleep_mock.assert_called_once_with(0.01)
 
 

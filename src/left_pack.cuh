@@ -91,8 +91,8 @@ template<int W,bool Staged,bool Vector> __global__ void mix(Byte* output,const B
             const int rr=row+8*part;size_t offset=size_t(rr)*k+col;char2 raw{};
             float low, high;
             if(amode!=0 && S!=Source::raw){
-                const float rx=float(pearl_jobgen::analytic_raw_byte(amode,Side::A,unsigned(col)));
-                const float ry=float(pearl_jobgen::analytic_raw_byte(amode,Side::A,unsigned(col+1)));
+                const float rx=float(pearl_jobgen::analytic_raw_byte(amode,seed,Side::A,unsigned(col)));
+                const float ry=float(pearl_jobgen::analytic_raw_byte(amode,seed,Side::A,unsigned(col+1)));
                 low=__fmaf_rn(v[2*part],p[part].beta,__fmul_rn(p[part].alpha,rx));
                 high=__fmaf_rn(v[2*part+1],p[part].beta,__fmul_rn(p[part].alpha,ry));
             }else{
@@ -129,7 +129,7 @@ template<int W,bool Staged,bool Vector> __global__ void mix(Byte* output,const B
     }
 }
 // Zero-SMEM analytic-mode kernel taking pre-cached E_A and F_A tables (eliminates repeated BLAKE3 E_A rebuilds!).
-template<int W,bool Vector> __global__ void mix_analytic(Byte* __restrict__ output,int rows,int k,
+template<int W,bool Vector> __global__ void mix_analytic(Byte* __restrict__ output,int rows,int k,Digest seed,
                                              const Byte* __restrict__ e,const Byte* __restrict__ f,
                                              const Row* __restrict__ params,int panel_rows,int local){
     constexpr int warps=4;
@@ -161,8 +161,8 @@ template<int W,bool Vector> __global__ void mix_analytic(Byte* __restrict__ outp
                          :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1),"r"(ones),"h"(sel));
         }
         const int col=base_col+8*j+(lane&3)*2;
-        const float rx=float(pearl_jobgen::analytic_raw_byte(amode,Side::A,unsigned(col)));
-        const float ry=float(pearl_jobgen::analytic_raw_byte(amode,Side::A,unsigned(col+1)));
+        const float rx=float(pearl_jobgen::analytic_raw_byte(amode,seed,Side::A,unsigned(col)));
+        const float ry=float(pearl_jobgen::analytic_raw_byte(amode,seed,Side::A,unsigned(col+1)));
 #pragma unroll
         for(int part=0;part<2;part++){
             const int rr=row+8*part;
@@ -252,21 +252,21 @@ __global__ void mix_analytic_fast_128(Byte* __restrict__ output, int rows, int k
     }
 }
 
-inline cudaError_t prepare_cached_analytic(int width,Byte* output,int rows,int k,
+inline cudaError_t prepare_cached_analytic(int width,Byte* output,int rows,int k,const Digest& seed,
         const Byte* e_rows,const Byte* f_table,const Row* meta,cudaStream_t stream=nullptr){
     if(width!=128||rows<1||!output||!e_rows||!f_table||!meta)return cudaErrorInvalidValue;
     const bool wide=(reinterpret_cast<uintptr_t>(output)&15u)==0;
     if(analytic_fast::fast_prep_enabled() && wide && (rows%256)==0 && (k%256)==0 && k<=8192){
         Word sum=0,peak=0;
-        if(analytic_fast::ensure_row_const(Side::A,unsigned(k),sum,peak)){
+        if(analytic_fast::ensure_row_const(Side::A,unsigned(k),seed,sum,peak)){
             const dim3 grid(k/256,rows/64);
             mix_analytic_fast_128<<<grid,128,0,stream>>>(output,rows,k,e_rows,f_table,meta);
             return cudaGetLastError();
         }
     }
     const dim3 grid((k+255)/256,(rows+15)/16);
-    if(wide)mix_analytic<128,true><<<grid,128,0,stream>>>(output,rows,k,e_rows,f_table,meta,rows,0);
-    else mix_analytic<128,false><<<grid,128,0,stream>>>(output,rows,k,e_rows,f_table,meta,rows,0);
+    if(wide)mix_analytic<128,true><<<grid,128,0,stream>>>(output,rows,k,seed,e_rows,f_table,meta,rows,0);
+    else mix_analytic<128,false><<<grid,128,0,stream>>>(output,rows,k,seed,e_rows,f_table,meta,rows,0);
     return cudaGetLastError();
 }
 template<int W,bool Staged>inline cudaError_t prepare_impl(Byte* output,int rows,int k,std::uint32_t first,

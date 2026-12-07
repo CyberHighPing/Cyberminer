@@ -94,7 +94,7 @@ inline cudaError_t commit(Byte* arena,Size capacity,const Plan& p,const Digest& 
     auto* roots=pearl_jobgen::device_roots(level,p);
     cudaError_t err;
     auto count=p.value_chunks;
-    if(analytic_fast::try_launch_value_leaves_l6(p,side,key,level,row_params,invalid,stream,err)){
+    if(analytic_fast::try_launch_value_leaves_l6(p,side,seed,key,level,row_params,invalid,stream,err)){
         if(err!=cudaSuccess)return err;
         count=p.value_chunks/64;
     }else if(!inline_leaves)err=value_leaves(arena,panel_capacity(p),p,seed,key,level,stream,row_params,invalid,side);

@@ -88,7 +88,7 @@ class Opening:
         if self.scales:
             content = host.SCALE_ONE*(actual//2)
         elif mode != "stock":
-            content = analytic_slice(mode, self.side, start, actual)
+            content = analytic_slice(mode, self.side, start, actual, seed=seed)
         else:
             xof = blake3(XOF_DOMAIN+self.side, key=seed)
             content = source_chunk(xof,start,actual).tobytes()

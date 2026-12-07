@@ -38,7 +38,7 @@ def source_chunk(xof,start,count):
     return ((bits[:,0]&127).astype(np.int16)+(bits[:,1]&127)-127).astype(np.int8)
 
 
-def analytic_row_bytes(mode, side):
+def analytic_row_bytes(mode, side, seed=None):
     """One period of a verified low-power periodic operand row (matches src/job_generator.cuh)."""
     resolved = normalize_operand_mode(mode)
     if resolved == "eco-k6":
@@ -58,15 +58,21 @@ def analytic_row_bytes(mode, side):
         row[32] = 122
     else:
         row[0] = 122
+    if seed is not None:
+        raw_seed = bytes(seed)
+        if len(raw_seed) != 32:
+            raise ValueError("analytic operand seed must be 32 bytes")
+        flips = np.unpackbits(np.frombuffer(raw_seed, dtype=np.uint8), bitorder="little")
+        row[192:448] = np.where(flips != 0, -row[192:448], row[192:448])
     return row
 
 
-def analytic_slice(mode, side, start, count):
+def analytic_slice(mode, side, start, count, seed=None):
     if start < 0 or count < 0:
         raise ValueError("negative operand slice")
     if count == 0:
         return b""
-    period = analytic_row_bytes(mode, side).tobytes()
+    period = analytic_row_bytes(mode, side, seed=seed).tobytes()
     p = len(period)
     off = start % p
     head = period[off:min(p, off + count)]
@@ -89,7 +95,7 @@ def operand(seed,side,rows,k,key,save=None,raw_sha=None,*,operand_mode="stock"):
     with (save.open("xb") if save is not None else nullcontext(None)) as out:
         for i in range(0,cells,BLOCK_CELLS):
             n=min(BLOCK_CELLS,cells-i)
-            codes=source_chunk(xs,i,n) if xs is not None else analytic_slice(mode,side,i,n)
+            codes=source_chunk(xs,i,n) if xs is not None else analytic_slice(mode,side,i,n,seed=seed)
             vals.update(codes)
             if out is not None:out.write(codes)
             if raw_sha is not None:raw_sha.update(codes)

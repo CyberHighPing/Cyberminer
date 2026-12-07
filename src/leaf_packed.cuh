@@ -74,8 +74,8 @@ template<bool Vector,bool Prefix> __device__ __forceinline__ void quantize(Byte*
             const int rr=row+8*part;size_t offset=size_t(rr)*k+col;char2 raw{};
             float low, high;
             if(amode!=0 && S!=Source::raw){
-                const float rx=float(pearl_jobgen::analytic_raw_byte(amode,Side::B,unsigned(col)));
-                const float ry=float(pearl_jobgen::analytic_raw_byte(amode,Side::B,unsigned(col+1)));
+                const float rx=float(pearl_jobgen::analytic_raw_byte(amode,seed,Side::B,unsigned(col)));
+                const float ry=float(pearl_jobgen::analytic_raw_byte(amode,seed,Side::B,unsigned(col+1)));
                 low=__fmaf_rn(v[2*part],p[part].beta,__fmul_rn(p[part].alpha,rx));
                 high=__fmaf_rn(v[2*part+1],p[part].beta,__fmul_rn(p[part].alpha,ry));
             }else{
@@ -180,8 +180,8 @@ template<bool Vector> __global__ void mix(Byte* output,int rows,int k,Size first
             const int rr=row+8*part;size_t offset=size_t(rr)*k+col;char2 raw{};
             float low, high;
             if(amode!=0 && S!=Source::raw){
-                const float rx=float(pearl_jobgen::analytic_raw_byte(amode,Side::B,unsigned(col)));
-                const float ry=float(pearl_jobgen::analytic_raw_byte(amode,Side::B,unsigned(col+1)));
+                const float rx=float(pearl_jobgen::analytic_raw_byte(amode,seed,Side::B,unsigned(col)));
+                const float ry=float(pearl_jobgen::analytic_raw_byte(amode,seed,Side::B,unsigned(col+1)));
                 low=__fmaf_rn(v[2*part],p[part].beta,__fmul_rn(p[part].alpha,rx));
                 high=__fmaf_rn(v[2*part+1],p[part].beta,__fmul_rn(p[part].alpha,ry));
             }else{
@@ -330,7 +330,7 @@ inline cudaError_t prepare(Byte* output,int rows,int k, std::uint32_t first,int 
     const int fpb=fast_prep_b_mode();
     if(fpb!=0 && wide && split==rows && (rows%192)==0 && (k%256)==0 && k<=8192){
         Word sum=0,peak=0;
-        if(analytic_fast::ensure_row_const(Side::B,unsigned(k),sum,peak)){
+        if(analytic_fast::ensure_row_const(Side::B,unsigned(k),seed,sum,peak)){
             Byte* eb=(ext_e && ext_e_rows>=192)?ext_e:e;
             const int cap_rows=(ext_e && ext_e_rows>=192)?ext_e_rows:batch;
             const int step=(fpb==2)?std::min((cap_rows/192)*192, 192*64):((cap_rows/192)*192);
