@@ -17,7 +17,7 @@ from hashrate import RateDisplay
 from native_scan import Plan, scan_plan, synthetic_headers
 
 BUILD = Path(__file__).resolve().parent / "build"
-VERSION = "v0.3.1"
+VERSION = "v0.3.2"
 
 
 class PublicArgumentParser(argparse.ArgumentParser):

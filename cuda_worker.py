@@ -111,15 +111,23 @@ class CudaWorker:
         try:
             self._out.put(line())
             while True:
-                frame=self._in.get()
-                if frame is None:
+                item=self._in.get()
+                if item is None:
                     proc.stdin.write(_WORD.pack(0))
                     proc.stdin.flush()
                     proc.stdin.close()
                     return
+                frame, stream_events = item
                 proc.stdin.write(frame)
                 proc.stdin.flush()
-                self._out.put(line())
+                if not stream_events:
+                    self._out.put(line())
+                else:
+                    while True:
+                        data=line()
+                        self._out.put(data)
+                        if not data.startswith(b'{"event":'):
+                            break
         except Exception as exc:
             self._out.put(exc)
 
@@ -154,7 +162,7 @@ class CudaWorker:
                 raise result
             return result
 
-    def request(self,args):
+    def request(self,args,*,on_event=None):
         frame=pack_arguments(args)
         with self._serial:
             try:
@@ -163,12 +171,16 @@ class CudaWorker:
                     self._busy=True
                 if started and self._reply(self._startup_timeout,"handshake") != _MAGIC:
                     raise WorkerError("incorrect scanner protocol greeting")
-                self._in.put(frame)
-                line=self._reply(self._request_timeout,"response")
-                result=json.loads(line.decode("utf-8"),parse_constant=_invalid_json_constant)
-                if not isinstance(result,dict):
-                    raise WorkerError("scanner reply must be one JSON object")
-                return result
+                self._in.put((frame, on_event is not None))
+                while True:
+                    line=self._reply(self._request_timeout,"response")
+                    result=json.loads(line.decode("utf-8"),parse_constant=_invalid_json_constant)
+                    if not isinstance(result,dict):
+                        raise WorkerError("scanner reply must be one JSON object")
+                    if on_event is not None and "event" in result:
+                        on_event(result)
+                        continue
+                    return result
             except BaseException as exc:
                 self.close(graceful=False)
                 if not isinstance(exc,Exception):

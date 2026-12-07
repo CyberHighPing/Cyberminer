@@ -341,8 +341,8 @@ struct Options {
     int m=0, n=0, k=0, h=4, w=128, rows=512, cols=8192, ks=-1, device=0, hit_capacity=256;
     unsigned bench_seed=0;
     int row_pad=0;
-    std::string a, b, out, dump, lanes, variant="auto", params, native_job, roots_out;
-    bool bench=false, progress=false, resident=false, fused=false, deferred=false, k_major=false, stream_b=false;
+    std::string a, b, out, dump, lanes, variant="auto", params, native_job, roots_out, cancel_file;
+    bool bench=false, progress=false, resident=false, fused=false, deferred=false, k_major=false, stream_b=false, stream_hits=false;
 };
 static int number(const std::string& s, int low, int high) {
     int v=0;
@@ -361,6 +361,7 @@ static Options parse(int argc, char** argv) {
         if (key=="--fuse-fold") { o.fused=true; continue; }
         if (key=="--defer-filter") { o.deferred=true; continue; }
         if (key=="--stream-b") { o.stream_b=true; continue; }
+        if (key=="--stream-hits") { o.stream_hits=true; continue; }
         if (key=="--k-major") { o.k_major=true; continue; }
         if (++i >= argc) throw std::runtime_error("missing value for " + key);
         std::string v=argv[i];
@@ -385,6 +386,7 @@ static Options parse(int argc, char** argv) {
         else if (key=="--ticket-params") o.params=v;
         else if (key=="--native-job") o.native_job=v;
         else if (key=="--roots-out") o.roots_out=v;
+        else if (key=="--cancel-file") o.cancel_file=v;
         else if (key=="--hit-capacity") o.hit_capacity=number(v,1,65536);
         else if (key=="--bench-seed") o.bench_seed=unsigned(number(v,0,std::numeric_limits<int>::max()));
         else throw std::runtime_error("unknown option: " + key);
@@ -406,7 +408,11 @@ static Options parse(int argc, char** argv) {
         if (o.bench || !o.a.empty() || !o.b.empty() || !o.params.empty() || o.out.empty() ||
             o.roots_out.empty() || o.roots_out==o.out || o.roots_out==o.dump || !o.lanes.empty())
             throw std::runtime_error("native jobs require distinct --out and --roots-out and use the committed plain layout");
+        if (!o.cancel_file.empty() && (o.cancel_file==o.out || o.cancel_file==o.roots_out || o.cancel_file==o.native_job))
+            throw std::runtime_error("--cancel-file must differ from job input and output paths");
         o.resident=true;
+    } else if (o.stream_hits || !o.cancel_file.empty()) {
+        throw std::invalid_argument("--stream-hits and --cancel-file require --native-job");
     } else if (!o.roots_out.empty() ||
                (o.bench ? (!o.a.empty() || !o.b.empty()) : (o.a.empty() || o.b.empty() || o.out.empty())))
         throw std::runtime_error("supply --a, --b and --out for mining, or --bench for synthetic input");
@@ -930,11 +936,18 @@ static int scan(const Options& o,WorkerBufferCache* pool=nullptr,pearl_device::W
     if (!pearl_device::supports_scan_shape(dev.name, o.m, o.n, o.k))
         throw std::invalid_argument("this board supports up to the testnet2 scan dimensions in this build");
 #ifdef PEARL_WITH_CUTLASS
-    if(o.stream_b && o.variant==verified_lt::name)return panel_reference::run(o);
+    if(o.stream_b && o.variant==verified_lt::name) {
+        if(o.stream_hits || !o.cancel_file.empty())
+            throw std::invalid_argument("--stream-hits and --cancel-file require right-resident --stream-b");
+        return panel_reference::run(o);
+    }
     if(o.stream_b && right_resident::enabled())return right_resident::run(o,pool);
+    if(o.stream_hits || !o.cancel_file.empty())
+        throw std::invalid_argument("--stream-hits and --cancel-file require right-resident --stream-b");
     if(o.stream_b)return column_stream::run(o,pool);
 #else
-    if(o.stream_b)throw std::invalid_argument("stream-B requires a CUTLASS-enabled build");
+    if(o.stream_b || o.stream_hits || !o.cancel_file.empty())
+        throw std::invalid_argument("stream-B requires a CUTLASS-enabled build");
 #endif
     bool may_retry=false;
     try { return scan_attempt(o,pool,true,may_retry); }

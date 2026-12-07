@@ -419,6 +419,229 @@ class StratumNetworkAndLoopTests(unittest.TestCase):
         )
         self.assertEqual(out.strip(), "OK")
 
+    def test_live_stream_submits_mid_scan_and_cancels_on_tip_change(self):
+        """Real PEARL-V4-SCAN/1 fake worker verifies mid-scan submit, tip abort, and worker reuse."""
+        from cuda_worker import CudaWorker
+        import native_scan as ns
+
+        notify1 = _make_notify(job_id="j_live_1", height=900, nonce=1)
+        notify1_ref = _make_notify(job_id="j_live_1b", height=900, nonce=1)
+        notify2 = _make_notify(job_id="j_live_2", height=901, nonce=2)
+        job1_raw = sm.PoolJob.from_notify(notify1)
+        job1_ref = sm.PoolJob.from_notify(notify1_ref)
+        job2_raw = sm.PoolJob.from_notify(notify2)
+        easy = (1 << 255) - 1
+        job1 = sm.PoolJob(job1_raw.job_id, job1_raw.height, job1_raw.header, job1_raw.ancestors, easy)
+        job1b = sm.PoolJob(job1_ref.job_id, job1_ref.height, job1_ref.header, job1_ref.ancestors, easy)
+        job2 = sm.PoolJob(job2_raw.job_id, job2_raw.height, job2_raw.header, job2_raw.ancestors, easy)
+
+        worker_code = (
+            "import json, os, pathlib, struct, sys, time\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "import native_scan as ns, sparse_tickets as sp\n"
+            "from lottery import jackpot_key, ticket_digest\n"
+            "sys.stdout.buffer.write(b'PEARL-V4-SCAN/1\\n'); sys.stdout.buffer.flush()\n"
+            "def rword():\n"
+            "    b = sys.stdin.buffer.read(4)\n"
+            "    return struct.unpack('<I', b)[0] if len(b) == 4 else 0\n"
+            "while True:\n"
+            "    n = rword()\n"
+            "    if n == 0: break\n"
+            "    argv = [sys.stdin.buffer.read(rword()).decode('utf-8') for _ in range(n)]\n"
+            "    opts = {}\n"
+            "    stream = '--stream-hits' in argv\n"
+            "    i = 0\n"
+            "    while i < len(argv):\n"
+            "        if argv[i] in ('--native-job','--roots-out','--out','--cancel-file','--m','--n','--k','--tile','--variant','--rows-per-pass','--cols-per-pass'):\n"
+            "            opts[argv[i]] = argv[i+1]; i += 2\n"
+            "        else:\n"
+            "            i += 1\n"
+            "    raw_ctl = pathlib.Path(opts['--native-job']).read_bytes()\n"
+            "    fields = ns.CONTROL.unpack_from(raw_ctl)\n"
+            "    dims = fields[1:6]; seed = fields[6]; bound = int.from_bytes(fields[9], 'little')\n"
+            "    prefix = raw_ctl[ns.CONTROL.size:]\n"
+            "    off = len(ns.TAG_DOMAIN) + len(bytes.fromhex(ns.PIN)) + ns.TAG_PARAMS.size\n"
+            "    hdr = prefix[off:off+76]; depth = prefix[off+76]; ch = prefix[off+77:]\n"
+            "    ancs = tuple(ch[j:j+108] for j in range(0, len(ch), 108))\n"
+            "    plan = ns.Plan(dims, seed, hdr, ancs, share_target=max(1, bound // (dims[2]*dims[3]*dims[4])))\n"
+            "    roots = ns.derive(plan, b'\\x05'*32, b'\\x06'*32)\n"
+            "    pathlib.Path(opts['--roots-out']).write_bytes(ns.ROOTS.pack(ns.ROOTS_MAGIC, *roots))\n"
+            "    key = jackpot_key(roots[2])\n"
+            "    m, nn, k, h, w = dims\n"
+            "    total = (m//h)*(nn//w)\n"
+            "    cancel_p = pathlib.Path(opts['--cancel-file']) if '--cancel-file' in opts else None\n"
+            "    fold0 = b'\\x12'*64; dig0 = ticket_digest(key, fold0)\n"
+            "    if stream:\n"
+            "        ev = {'event':'hit','tile':0,'fold':fold0.hex(),'digest':dig0.hex()}\n"
+            "        sys.stdout.write(json.dumps(ev, separators=(',',':')) + '\\n'); sys.stdout.flush()\n"
+            "    if os.environ.get('FAKE_WAIT_CANCEL') == '1' and cancel_p is not None:\n"
+            "        deadline = time.monotonic() + 3.0\n"
+            "        while time.monotonic() < deadline and not cancel_p.exists():\n"
+            "            time.sleep(0.01)\n"
+            "        if cancel_p.exists():\n"
+            "            rep = {'mode':'native_job','m':m,'n':nn,'k':k,'tile_h':h,'tile_w':w,\n"
+            "                   'sparse_filter':True,'threshold_hits':1,'tiles':total//4,\n"
+            "                   'scan_wall_s':0.2,'gemm_ms':150.0,'kernel_tmac_s':100.0,\n"
+            "                   'scan_equivalent_th_s':99.0,'aborted':True}\n"
+            "            sys.stdout.write(json.dumps(rep) + '\\n'); sys.stdout.flush(); continue\n"
+            "    head = bytearray(sp.make_params(plan.meta(roots)))\n"
+            "    sp.COUNTS.pack_into(head, 48, total, 1)\n"
+            "    pathlib.Path(opts['--out']).write_bytes(bytes(head) + sp.RECORD.pack(0, fold0, dig0))\n"
+            "    strip = min(3584, m); strips = (m + strip - 1) // strip\n"
+            "    edge = nn % 192\n"
+            "    if edge == 64: edge = 256\n"
+            "    fold_b = (strip//h)*(nn//w)*64; body_b = nn*k + strip*k\n"
+            "    wins = (m//4096)*(nn//49152)\n"
+            "    macs = m*nn*k\n"
+            "    rep = {'mode':'native_job','variant':opts['--variant'],'m':m,'n':nn,'k':k,'tile_h':h,'tile_w':w,\n"
+            "           'rows_per_pass':4096,'cols_per_pass':49152,'k_per_pass':k,'row_pitch_bytes':k,\n"
+            "           'resident_operands':False,'streamed_b':False,'streamed_a':True,'resident_operand':'B',\n"
+            "           'sparse_filter':True,'deferred_filter':True,'overlapped_fold':False,'coalesced_fold':False,\n"
+            "           'gemm_includes_fold':True,'threshold_hits':1,'tiles':total,'passes':wins,'fused_stream_calls':wins,\n"
+            "           'generate_commit_s':0.05,'noise_quantize_s':0.01,'regenerate_b_s':0.0,'ticket_wall_s':0.001,\n"
+            "           'gemm_ms':1000.0,'fold_ms':0,'scan_wall_s':1.0,'kernel_tmac_s':macs/1e12,\n"
+            "           'scan_equivalent_th_s':macs/1e12,'computed_output_cells':m*nn,'physical_a_strip_rows':strip,\n"
+            "           'physical_a_strips':strips,'physical_matrix_kernel_launches':strips*(int(nn>edge)+int(edge>0)),\n"
+            "           'B_reuse_grid_N':1,'A_streamed_value_leaves':True,'resident_A_segment':128,'resident_B_segment':256,\n"
+            "           'requested_native_fold':'paired','actual_native_fold':'paired','fold_domain_rows':m+nn,\n"
+            "           'raw_product_buffer_bytes':0,'cublaslt_calls':0,'cublaslt_attempts':0,'cublaslt_fallback_calls':0,\n"
+            "           'cutlass_fallback_calls':0,'native_fallback_calls':0,'cublaslt_workspace_bytes':0,\n"
+            "           'fold_buffer_bytes':fold_b,'arena_bytes':body_b+fold_b,'job_scratch_bytes':1024,\n"
+            "           'filter_counter_bytes':1024,'explicit_gpu_bytes':body_b+fold_b+2048,'rect_fold_kernel':'fused',\n"
+            "           'aborted':False}\n"
+            "    sys.stdout.write(json.dumps(rep) + '\\n'); sys.stdout.flush()\n"
+        )
+
+        class LiveFakeClient:
+            def __init__(self, initial):
+                self._lock = threading.Lock()
+                self._cur = initial
+                self._cb = None
+                self.submitted = []
+                self.first_submitted = threading.Event()
+
+            def set_tip_callback(self, cb):
+                with self._lock:
+                    self._cb = cb
+
+            def push_job(self, new_job):
+                with self._lock:
+                    prev = self._cur
+                    self._cur = new_job
+                    cb = self._cb if not new_job.same_tip(prev) else None
+                if cb is not None:
+                    cb(new_job)
+
+            def latest_job(self):
+                with self._lock:
+                    return self._cur
+
+            def submit(self, job_id, raw, *, use_gzip=True):
+                self.submitted.append((job_id, len(raw), use_gzip))
+                self.first_submitted.set()
+                return {"id": len(self.submitted), "result": True, "error": None}
+
+        def fake_open(_prog, _stage, tile, out, _limit, env=None):
+            out.write_bytes(b"\xaa" * 32)
+            raw = bytes([tile + 7]) * 48
+            return raw, hashlib.sha256(raw).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "fake_worker.py"
+            script.write_text(worker_code, encoding="utf-8")
+            args = fp8miner.arguments(["pool", "--url", "stratum+tcp://pool.example:3390",
+                                       "--wallet", "tprl1pexamplewallet", "--preset", "testnet2-eco"])
+            import os
+            env = {**os.environ, "FAKE_WAIT_CANCEL": "1"}
+            with CudaWorker([sys.executable, "-B", str(script)], env=env) as worker:
+                fc = LiveFakeClient(job1)
+                def switcher():
+                    # Wait until share #0 is ACTUALLY submitted mid-scan!
+                    self.assertTrue(fc.first_submitted.wait(timeout=2.5))
+                    # Same-height job_id refresh must NOT cancel scan
+                    fc.push_job(job1b)
+                    # Different height triggers cancel_file immediately
+                    fc.push_job(job2)
+
+                t = threading.Thread(target=switcher, daemon=True)
+                t.start()
+                res1 = sm.scan_and_submit_once(args, fc, job1, 1, worker,
+                                               seen_shares=set(), open_fn=fake_open)
+                t.join(timeout=3.0)
+                self.assertTrue(res1["aborted"])
+                self.assertEqual(res1["shares_accepted"], 1)
+                self.assertEqual(res1["status"], "share_accepted")
+                self.assertLess(res1["scanned_tiles"], res1["tickets"])
+                self.assertFalse(worker.closed)
+                pid1 = worker.pid
+
+                # Second scan reuses exact same persistent worker and stops immediately via --max-shares 1
+                args.max_shares = 1
+                fc2 = LiveFakeClient(job2)
+                res2 = sm.scan_and_submit_once(args, fc2, job2, 2, worker,
+                                               seen_shares=set(), open_fn=fake_open)
+                self.assertTrue(res2["aborted"])
+                self.assertEqual(res2["shares_accepted"], 1)
+                self.assertEqual(worker.pid, pid1)
+
+    def test_stratum_client_tip_callback_set_target_and_tampered_stream_hit(self):
+        notify1 = _make_notify(job_id="j1", height=200, nonce=1)
+        notify1_same = _make_notify(job_id="j1_ref", height=200, nonce=1)
+        notify2 = _make_notify(job_id="j2", height=201, nonce=2)
+        new_target_hex = "00000fff" + "00" * 28
+        events = []
+        done = threading.Event()
+
+        def handle(conn):
+            with conn:
+                rf = conn.makefile("rb")
+                auth = json.loads(rf.readline().decode("utf-8"))
+                conn.sendall((json.dumps({"method": "mining.notify", "params": notify1}) + "\n").encode("ascii"))
+                conn.sendall((json.dumps({"id": auth["id"], "result": True, "error": None}) + "\n").encode("ascii"))
+                done.wait(2.0)
+                conn.sendall((json.dumps({"method": "mining.notify", "params": notify1_same}) + "\n").encode("ascii"))
+                conn.sendall((json.dumps({"method": "mining.set_target", "params": [new_target_hex]}) + "\n").encode("ascii"))
+                conn.sendall((json.dumps({"method": "mining.notify", "params": notify2}) + "\n").encode("ascii"))
+
+        got_tip2 = threading.Event()
+        port = self._start_server(handle)
+        client = sm.StratumClient(f"stratum+tcp://127.0.0.1:{port}", "tprl1pexamplewallet", timeout=5.0)
+        try:
+            client.connect()
+            def cb(j):
+                events.append(None if j is None else j.job_id)
+                if j is not None and j.job_id == "j2":
+                    got_tip2.set()
+            client.set_tip_callback(cb)
+            done.set()
+            self.assertTrue(got_tip2.wait(timeout=3.0))
+            # Only tip change j2 fired callback; same-height j1_ref and set_target did not
+            self.assertEqual(events[0], "j2")
+        finally:
+            client.close()
+        self.assertIn(None, events)  # disconnect fires None callback
+
+        # Verify tampered streamed hit digest is rejected by native_scan.scan_plan
+        import native_scan as ns
+        class BadWorker:
+            def __init__(self): self.closed = False
+            def request(self, _flags, *, on_event=None):
+                stage = Path(_flags[_flags.index("--roots-out") + 1]).parent
+                roots = ns.derive(plan, b"\x01"*32, b"\x02"*32)
+                (stage / "roots.bin").write_bytes(ns.ROOTS.pack(ns.ROOTS_MAGIC, *roots))
+                on_event({"event": "hit", "tile": 0, "fold": "00"*64, "digest": "ff"*32})
+                return {}
+            def close(self, graceful=False): self.closed = True
+
+        hdr, ancs = synthetic_headers(0x18010000, nonce=9)
+        plan = Plan((131072, 147456, 6144, 16, 96), b"\x09"*32, hdr, tuple(ancs), share_target=(1 << 255) - 1)
+        args = fp8miner.arguments(["pool", "--url", "stratum+tcp://pool.example:3390",
+                                   "--wallet", "tprl1pexamplewallet", "--preset", "testnet2-eco"])
+        bw = BadWorker()
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+            ns.scan_plan(plan, args, Path(tmp), bw, on_hit=lambda *a: None)
+        self.assertTrue(bw.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

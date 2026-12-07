@@ -9,7 +9,8 @@ import subprocess
 
 from cuda_worker import (FUSED_STREAM_VARIANT, STREAM_COLS, STREAM_ROWS, STREAM_VARIANTS,
                          abort_on_error, preset_cols, preset_strip, scanner_environment, streamed_variant)
-from lottery import CONTROL_REVISION as PIN, difficulty_bound, small_digest
+from lottery import (CONTROL_REVISION as PIN, difficulty_bound, jackpot_key,
+                     meets_bound, small_digest, ticket_digest)
 import sparse_tickets as sparse
 
 CHUNK = 1024
@@ -275,9 +276,38 @@ def check_native_report(report, plan, args, hits):
                 raise ValueError("streamed scanner did not account for each dense multiplication window")
 
 
-def scan_plan(plan, args, stage, worker=None):
-    """Scan one encoded job and check its roots, complete hit file and work accounting."""
+def check_aborted_native_report(report, plan, args, hits):
+    if not isinstance(report, dict) or report.get("aborted") is not True:
+        raise ValueError("aborted native scanner reply missing aborted=true")
     m, n, k, h, w = plan.dims
+    total = (m // h) * (n // w)
+    expected = {"mode": "native_job", "m": m, "n": n, "k": k, "tile_h": h, "tile_w": w,
+                "sparse_filter": True, "threshold_hits": hits}
+    for field, value in expected.items():
+        if type(report.get(field)) is not type(value) or report[field] != value:
+            raise ValueError(f"aborted native scanner returned incorrect {field}")
+    tiles = report.get("tiles")
+    if type(tiles) is not int or not 0 <= tiles <= total:
+        raise ValueError("aborted native scanner returned invalid tile count")
+    for field in ("scan_wall_s", "gemm_ms", "kernel_tmac_s", "scan_equivalent_th_s"):
+        value = report.get(field)
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"aborted native scanner returned invalid {field}")
+
+
+def _parse_hex_bytes(value, expected_len, name):
+    if not isinstance(value, str) or len(value) != 2 * expected_len:
+        raise ValueError(f"invalid streamed {name}")
+    raw = bytes.fromhex(value)
+    if len(raw) != expected_len:
+        raise ValueError(f"invalid streamed {name}")
+    return raw
+
+
+def scan_plan(plan, args, stage, worker=None, *, cancel_file=None, on_hit=None):
+    """Scan one encoded job and check its roots, hit records, and work accounting."""
+    m, n, k, h, w = plan.dims
+    total_tiles = (m // h) * (n // w)
     streaming = getattr(args,"stream_b",False)
     variant = streamed_variant(args,plan.dims) if streaming else (getattr(args,"variant",None) or "auto")
     control = stage / "control.bin"
@@ -298,14 +328,79 @@ def scan_plan(plan, args, stage, worker=None):
         flags.extend("--" + option.replace("_","-") for option in ("fuse_fold", "defer_filter", "resident") if getattr(args,option,False))
     if getattr(args,"k_per_pass",None) is not None:
         flags.extend(("--k-per-pass",str(args.k_per_pass)))
+    if cancel_file is not None:
+        flags.extend(("--cancel-file", str(cancel_file)))
+    if on_hit is not None:
+        flags.append("--stream-hits")
+
+    live_roots = None
+    live_key = None
+    bound = plan.bound
+    streamed_tiles = set()
+
+    def handle_event(event):
+        nonlocal live_roots, live_key
+        if event.get("event") != "hit":
+            raise ValueError("unknown scanner stream event")
+        if live_roots is None:
+            live_roots = load_roots(plan, roots_file)
+            live_key = jackpot_key(live_roots[2])
+        tile = event.get("tile")
+        if type(tile) is not int or not 0 <= tile < total_tiles or tile in streamed_tiles:
+            raise ValueError("streamed hit tile is out of range or repeated")
+        folded = _parse_hex_bytes(event.get("fold"), 64, "fold")
+        claimed = _parse_hex_bytes(event.get("digest"), 32, "digest")
+        digest = ticket_digest(live_key, folded)
+        if digest != claimed:
+            raise ValueError(f"streamed ticket digest mismatch at tile {tile}")
+        if not meets_bound(digest, bound):
+            raise ValueError(f"streamed tile {tile} misses the job difficulty")
+        streamed_tiles.add(tile)
+        on_hit(live_roots, tile, folded, digest)
+
     with abort_on_error(worker):
         if worker is None:
-            result = subprocess.run([str(args.scanner.resolve()), *flags], check=True, stdout=subprocess.PIPE,
-                                    text=True, env=scanner_environment(args))
-            report = json.loads(result.stdout)
+            if on_hit is None:
+                result = subprocess.run([str(args.scanner.resolve()), *flags], check=True, stdout=subprocess.PIPE,
+                                        text=True, env=scanner_environment(args))
+                report = json.loads(result.stdout)
+            else:
+                proc = subprocess.Popen([str(args.scanner.resolve()), *flags], stdout=subprocess.PIPE,
+                                        text=True, env=scanner_environment(args))
+                report = None
+                try:
+                    for raw_line in proc.stdout:
+                        if len(raw_line) > 65536:
+                            raise ValueError("scanner stream line exceeds limit")
+                        msg = json.loads(raw_line)
+                        if not isinstance(msg, dict):
+                            raise ValueError("scanner stream line must be a JSON object")
+                        if "event" in msg:
+                            handle_event(msg)
+                        else:
+                            report = msg
+                            break
+                    rc = proc.wait()
+                except BaseException:
+                    proc.kill()
+                    proc.wait()
+                    raise
+                if rc != 0 or report is None:
+                    raise subprocess.CalledProcessError(rc, [str(args.scanner.resolve()), *flags])
         else:
-            report = worker.request(flags)
+            report = worker.request(flags) if on_hit is None else worker.request(flags, on_event=handle_event)
+        if cancel_file is not None and isinstance(report, dict) and report.get("aborted") is True:
+            check_aborted_native_report(report, plan, args, len(streamed_tiles))
+            return live_roots, len(streamed_tiles), report
         roots = load_roots(plan, roots_file)
-        count = parse_hits(plan, roots, hits_file)
+        if live_roots is not None and roots != live_roots:
+            raise ValueError("final roots differ from streamed roots")
+        if on_hit is None:
+            count = parse_hits(plan, roots, hits_file)
+        else:
+            file_tiles = {tile for tile, _f, _d in sparse.verified_records(plan.meta(roots), hits_file)}
+            if file_tiles != streamed_tiles:
+                raise ValueError("streamed hit set differs from finalized sparse output")
+            count = len(file_tiles)
         check_native_report(report, plan, args, count)
     return roots, count, report

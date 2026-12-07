@@ -13,6 +13,7 @@ import base64
 from dataclasses import dataclass
 import gzip
 import hashlib
+import inspect
 import ipaddress
 import json
 import math
@@ -234,6 +235,21 @@ def _open_socks5(proxy_host: str, proxy_port: int, target_host: str, target_port
         raise
 
 
+def _tune_socket(sock: socket.socket) -> None:
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for name, value in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+            opt = getattr(socket, name, None)
+            if opt is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+    except OSError:
+        pass
+
+
 def open_tunnel(host: str, port: int, *, use_tls: bool, proxy_url: str | None,
                 timeout: float) -> tuple[socket.socket, bytes]:
     leftover = b""
@@ -249,6 +265,7 @@ def open_tunnel(host: str, port: int, *, use_tls: bool, proxy_url: str | None,
     else:
         sock = socket.create_connection((host, port), timeout=timeout)
         sock.settimeout(timeout)
+    _tune_socket(sock)
     if use_tls:
         try:
             ctx = ssl.create_default_context()
@@ -450,6 +467,11 @@ class StratumClient:
         self._next_id = 0
         self._pending: dict[int, queue.Queue] = {}
         self._latest_job: PoolJob | None = None
+        self._tip_callback = None
+
+    def set_tip_callback(self, callback) -> None:
+        with self._lock:
+            self._tip_callback = callback
 
     def connect(self) -> None:
         self.close()
@@ -479,12 +501,18 @@ class StratumClient:
             self._closed_err = exc
             waiters = list(self._pending.values())
             self._pending.clear()
+            cb = self._tip_callback
         for waiter in waiters:
             try:
                 waiter.put_nowait(exc)
             except queue.Full:
                 pass
         self._job_ready.set()
+        if cb is not None:
+            try:
+                cb(None)
+            except Exception:
+                pass
 
     def _handle_line(self, raw_line: bytes) -> None:
         text = raw_line.decode("utf-8", errors="strict").strip()
@@ -493,11 +521,37 @@ class StratumClient:
         msg = json.loads(text)
         if not isinstance(msg, dict):
             raise StratumError("Stratum message must be a JSON object")
-        if msg.get("method") == "mining.notify":
+        method = msg.get("method")
+        if method == "mining.notify":
             job = PoolJob.from_notify(msg.get("params"))
+            cb = None
             with self._lock:
+                prev = self._latest_job
                 self._latest_job = job
+                if prev is not None and not job.same_tip(prev):
+                    cb = self._tip_callback
             self._job_ready.set()
+            if cb is not None:
+                try:
+                    cb(job)
+                except Exception:
+                    pass
+            return
+        if method == "mining.set_target":
+            params = msg.get("params")
+            raw_t = params.get("target") if isinstance(params, dict) else (
+                params[0] if isinstance(params, list) and len(params) == 1 else None
+            )
+            if isinstance(raw_t, str) and len(raw_t) == 64:
+                new_target = int.from_bytes(_hex_bytes(raw_t, 32, "target"), "big")
+                if 0 < new_target <= _U256:
+                    with self._lock:
+                        cur = self._latest_job
+                        if cur is not None:
+                            self._latest_job = PoolJob(
+                                cur.job_id, cur.height, cur.header, cur.ancestors,
+                                new_target, cur.share_bits, cur.difficulty,
+                            )
             return
         rid = msg.get("id")
         if type(rid) is int:
@@ -597,6 +651,16 @@ def _local_verify(pm, header_bytes: bytes, raw: bytes) -> tuple[bool, str]:
     return bool(ok), str(detail)
 
 
+def _supports_live_scan(scan_fn) -> bool:
+    if scan_fn is scan_plan:
+        return True
+    try:
+        sig = inspect.signature(scan_fn)
+    except (TypeError, ValueError):
+        return False
+    return "cancel_file" in sig.parameters and "on_hit" in sig.parameters
+
+
 def scan_and_submit_once(args, client: StratumClient, job: PoolJob, attempt: int, worker,
                          *, seen_shares: set[tuple[str, str]], pm=None,
                          scan_fn=scan_plan, open_fn=open_tile_proof) -> dict:
@@ -605,91 +669,221 @@ def scan_and_submit_once(args, client: StratumClient, job: PoolJob, attempt: int
         raise ValueError(f"requested ancestor depth {args.ancestor_depth}, but pool supplied {len(job.ancestors)}")
     h, w = map(int, args.tile.lower().split("x"))
     dims = (args.m, args.n, args.k, h, w)
+    total_tiles = (args.m // h) * (args.n // w)
     plan = Plan(dims, secrets.token_bytes(32), job.header, job.ancestors[:args.ancestor_depth],
                 share_target=job.share_target)
     display = getattr(args, "rate_display", None)
     use_gzip = not getattr(args, "no_gzip", False)
     prover_env = scanner_environment(args)
+    max_shares = getattr(args, "max_shares", 0)
     work_parent = getattr(args, "work_dir", None)
     if work_parent is not None:
         Path(work_parent).mkdir(mode=0o700, parents=True, exist_ok=True)
 
+    # Stream hits and cancel mid-scan whenever pure-CPU .cut checkpoints are enabled.
+    live_stream = (_supports_live_scan(scan_fn)
+                   and getattr(args, "proof_checkpoints", "0") == "1"
+                   and getattr(args, "fast_profile", False))
+
     accepted = rejected = stale = duplicate = low_diff = inadmissible = 0
     last_error = ""
+    aborted = False
+    scanned_tiles = total_tiles
+
+    def submit_one(stage: Path, tile: int) -> str:
+        nonlocal accepted, rejected, stale, duplicate, low_diff, inadmissible, last_error
+        try:
+            cur = client.latest_job()
+        except ConnectionError:
+            raise
+        if not cur.same_tip(job):
+            stale += 1
+            return "stop_stale"
+        try:
+            proof_limit = _checked_proof_limit(plan, tile)
+        except ValueError:
+            inadmissible += 1
+            return "continue"
+        proof_out = stage / f"tile-{tile}.plain.bin"
+        try:
+            raw, sha = open_fn(Path(args.gpu_prover), stage, tile, proof_out,
+                               proof_limit, env=prover_env)
+        finally:
+            try:
+                proof_out.unlink()
+            except OSError:
+                pass
+        key = (job.job_id, sha)
+        if key in seen_shares:
+            duplicate += 1
+            return "continue"
+        if pm is not None:
+            ok, detail = _local_verify(pm, job.header, raw)
+            if not ok:
+                if detail == "The jackpot is not admissible":
+                    inadmissible += 1
+                    return "continue"
+                rejected += 1
+                last_error = detail[:160]
+                return "continue"
+        if len(seen_shares) >= MAX_SEEN_SHARES:
+            seen_shares.clear()
+        seen_shares.add(key)
+        reply = client.submit(job.job_id, raw, use_gzip=use_gzip)
+        status, code, note = classify_submit_reply(reply)
+        if status == "accepted":
+            accepted += 1
+            if max_shares and accepted >= max_shares:
+                return "stop_max"
+        elif status == "stale":
+            stale += 1
+            return "stop_stale"
+        elif status == "duplicate":
+            duplicate += 1
+        elif status == "low_difficulty":
+            low_diff += 1
+        elif status == "inadmissible":
+            inadmissible += 1
+        else:
+            rejected += 1
+            last_error = f"code={code} {note}".strip()
+        return "continue"
+
     with tempfile.TemporaryDirectory(dir=work_parent, prefix=".fp8-pool-") as tmp:
         stage = Path(tmp)
         if display is not None:
             display.phase("scanning")
         t0 = time.perf_counter()
-        roots, count, report = scan_fn(plan, args, stage, worker)
-        t1 = time.perf_counter()
-        if display is not None:
-            display.completed(args.m * args.n * args.k, t1 - t0, t1,
-                              "submitting shares" if count else "scan complete")
-        meta = plan.meta(roots)
-        if count:
-            cur = client.latest_job()
-            if not cur.same_tip(job):
-                stale += count
-            else:
-                hits_path = stage / "hits.phits"
-                for tile, _fold, _digest in sparse.verified_records(meta, hits_path):
-                    if not client.latest_job().same_tip(job):
-                        stale += 1
-                        break
+        if live_stream:
+            cancel_path = stage / ".cancel"
+            stop_submit = threading.Event()
+            tip_changed = threading.Event()
+            hit_queue: queue.Queue = queue.Queue()
+            submit_error: list[BaseException] = []
+            cancel_lock = threading.Lock()
+
+            def trigger_cancel(is_tip: bool = False) -> None:
+                if is_tip:
+                    tip_changed.set()
+                with cancel_lock:
                     try:
-                        proof_limit = _checked_proof_limit(plan, tile)
-                    except ValueError:
-                        inadmissible += 1
+                        with open(cancel_path, "ab"):
+                            pass
+                    except OSError:
+                        pass
+
+            def on_tip_event(new_job: PoolJob | None) -> None:
+                if new_job is None or not new_job.same_tip(job):
+                    stop_submit.set()
+                    trigger_cancel(is_tip=new_job is not None)
+
+            def submit_loop() -> None:
+                nonlocal stale
+                while True:
+                    tile = hit_queue.get()
+                    if tile is None:
+                        return
+                    if stop_submit.is_set():
+                        if tip_changed.is_set():
+                            stale += 1
                         continue
-                    proof_out = stage / f"tile-{tile}.plain.bin"
-                    raw, sha = open_fn(Path(args.gpu_prover), stage, tile, proof_out,
-                                       proof_limit, env=prover_env)
-                    key = (job.job_id, sha)
-                    if key in seen_shares:
-                        duplicate += 1
+                    try:
+                        action = submit_one(stage, tile)
+                    except BaseException as exc:
+                        submit_error.append(exc)
+                        stop_submit.set()
+                        trigger_cancel(is_tip=False)
                         continue
-                    if pm is not None:
-                        ok, detail = _local_verify(pm, job.header, raw)
-                        if not ok:
-                            if detail == "The jackpot is not admissible":
-                                inadmissible += 1
-                                continue
-                            rejected += 1
-                            last_error = detail[:160]
-                            continue
-                    if len(seen_shares) >= MAX_SEEN_SHARES:
-                        seen_shares.clear()
-                    seen_shares.add(key)
-                    if display is not None:
-                        display.phase("submitting")
-                    reply = client.submit(job.job_id, raw, use_gzip=use_gzip)
-                    status, code, note = classify_submit_reply(reply)
-                    if status == "accepted":
-                        accepted += 1
-                    elif status == "stale":
-                        stale += 1
-                        break
-                    elif status == "duplicate":
-                        duplicate += 1
-                    elif status == "low_difficulty":
-                        low_diff += 1
-                    elif status == "inadmissible":
-                        inadmissible += 1
-                    else:
-                        rejected += 1
-                        last_error = f"code={code} {note}".strip()
-                    max_shares = getattr(args, "max_shares", 0)
-                    if max_shares and accepted >= max_shares:
-                        break
+                    if action == "stop_stale":
+                        stop_submit.set()
+                        trigger_cancel(is_tip=True)
+                    elif action == "stop_max":
+                        stop_submit.set()
+                        trigger_cancel(is_tip=False)
+
+            def on_stream_hit(_roots, tile: int, _fold: bytes, _digest: bytes) -> None:
+                hit_queue.put(tile)
+
+            set_cb = getattr(client, "set_tip_callback", None)
+            submitter = threading.Thread(target=submit_loop, name="stratum-submit", daemon=True)
+            submitter.start()
+            try:
+                if set_cb is not None:
+                    set_cb(on_tip_event)
+                # Close the race window if the tip switched before callback registration.
+                try:
+                    if not client.latest_job().same_tip(job):
+                        on_tip_event(client.latest_job())
+                except ConnectionError:
+                    stop_submit.set()
+                    trigger_cancel(is_tip=False)
+                    raise
+                if tip_changed.is_set():
+                    roots, count, report = None, 0, {
+                        "aborted": True, "tiles": 0, "scan_wall_s": 0.0, "scan_equivalent_th_s": 0.0,
+                    }
+                else:
+                    roots, count, report = scan_fn(
+                        plan, args, stage, worker, cancel_file=cancel_path, on_hit=on_stream_hit
+                    )
+            finally:
+                if set_cb is not None:
+                    set_cb(None)
+                hit_queue.put(None)
+                submitter.join()
+
+            t1 = time.perf_counter()
+            aborted = bool(report.get("aborted", False))
+            raw_tiles = report.get("tiles", total_tiles)
+            scanned_tiles = raw_tiles if type(raw_tiles) is int and 0 <= raw_tiles <= total_tiles else total_tiles
+            if display is not None and scanned_tiles > 0:
+                display.completed(scanned_tiles * h * w * args.k, t1 - t0, t1,
+                                  "tip switched" if (aborted and tip_changed.is_set()) else "scan complete")
+            if submit_error:
+                raise submit_error[0]
+            if not aborted and count == 0:
+                pass
+            elif aborted and not tip_changed.is_set() and not (max_shares and accepted >= max_shares):
+                # Re-check connection state when cancel was triggered by a disconnect.
+                client.latest_job()
+        else:
+            roots, count, report = scan_fn(plan, args, stage, worker)
+            t1 = time.perf_counter()
+            if display is not None:
+                display.completed(args.m * args.n * args.k, t1 - t0, t1,
+                                  "submitting shares" if count else "scan complete")
+            meta = plan.meta(roots)
+            if count:
+                cur = client.latest_job()
+                if not cur.same_tip(job):
+                    stale += count
+                else:
+                    hits_path = stage / "hits.phits"
+                    for tile, _fold, _digest in sparse.verified_records(meta, hits_path):
+                        if display is not None:
+                            display.phase("submitting")
+                        action = submit_one(stage, tile)
+                        if action in ("stop_stale", "stop_max"):
+                            break
+
+    if accepted:
+        status_label = "share_accepted"
+    elif aborted and not (rejected or duplicate or low_diff):
+        status_label = "aborted_tip_change"
+    elif stale and not (rejected or duplicate or low_diff):
+        status_label = "stale_before_submit"
+    else:
+        status_label = "no_share"
 
     summary = {
-        "status": "share_accepted" if accepted else ("stale_before_submit" if stale and not (rejected or duplicate or low_diff) else "no_share"),
+        "status": status_label,
         "attempt": attempt,
         "height": job.height,
         "job_id": job.job_id,
         "operand_mode": preset_operand_mode(args),
-        "tickets": (args.m // h) * (args.n // w),
+        "tickets": total_tiles,
+        "scanned_tiles": scanned_tiles,
+        "aborted": aborted,
         "threshold_hits": count,
         "shares_accepted": accepted,
         "shares_rejected": rejected + duplicate + low_diff,

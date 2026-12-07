@@ -1,8 +1,43 @@
-# Cyberminer v0.3.1 技术说明与实测 / Technical Notes & Measurements
+# Cyberminer v0.3.2 技术说明与实测 / Technical Notes & Measurements
 
-*本文件面向开发者、复测者与 Agent，集中记录完整参数、测量口径、内核实现细节与离线证明验收；日常使用见根目录 [`README.md`](README.md)。*
+*本文件面向开发者、复测者与 Agent，集中记录编译安装、矿池 / Solo 启动命令、完整参数、测量口径、内核实现细节与证明验收；概览见根目录 [`README.md`](README.md)。*
 
-*Detailed specs, test conditions, kernel architecture notes, and offline proof verification receipts for developers and agents. For a short overview, see [`README.md`](README.md).* [结构化数据 / JSON](benchmarks.json)
+*Quick start, detailed specs, test conditions, kernel architecture notes, and proof verification receipts. For the short overview, see [`README.md`](README.md).* [结构化数据 / JSON](benchmarks.json)
+
+---
+
+## 0. 快速开始 / Quick Start (RTX 5060 Ti 8 GB, Linux x86_64 / WSL2)
+
+也可直接从 [Releases](https://github.com/CyberHighPing/Cyberminer/releases) 下载静态链接预编译包（`glibc 2.38+`，`pool` 模式支持零第三方依赖 `python3 -S -B` 运行）。源码编译需 Python 3.11+、CUDA Toolkit 13.0、CUTLASS 4.4.2、g++ (C++17 + OpenMP)、binutils、OpenSSL 3 开发包：
+
+```sh
+export CUTLASS_ROOT="$PWD/../cutlass"
+export CUDA_VISIBLE_DEVICES=0
+python3 -m venv .venv && . .venv/bin/activate
+python3 -m pip install -r requirements.txt
+bash build.sh
+
+# 自检 & 测速 / Smoke test & benchmark
+python3 -B fp8miner.py bench --quick
+python3 -B fp8miner.py bench --preset eco --jobs 2
+```
+
+**矿池挖矿 / Stratum V4 Pool**（默认启用 strip 级流式边扫边交、换块即时中断、`gzip` 证明压缩 ~100×，无需本地 `pearl_mining` 扩展；支持 `stratum+tcp://`、`stratum+ssl://` 与可选 `--proxy`）：
+
+```sh
+python3 -B fp8miner.py pool --preset eco \
+  --url stratum+tcp://<pool-host>:<port> \
+  --wallet <YOUR_ADDRESS> --worker rig1 --pass x
+```
+
+*需要更短单题周期也可选 `--preset testnet2-eco`（`131,072×147,456×6,144`，单题 `~1.20 s`，`98.8 TH/s`）；`eco` / `speed` / `eco-k4` 全尺寸预设在 `pool` 模式下默认采用双槽流水线流式吐票（`--stream-hits` + `--cancel-file`），每完成一个行条带（`~124–130 ms` @ `7,001 MHz`）即异步纯 CPU 开叶提交，换块时在 `~1–2` 个条带内中断并保留 VRAM 缓冲池常驻（194 s 目标出块间隔下理论扫描 stale 约 `0.13%` + 网络传播延迟）。*
+
+**Solo 挖矿 / Local Gateway**（本地官方网关 Unix socket）：
+
+```sh
+python3 -B fp8miner.py mine --preset eco \
+  --socket "$PEARL_GATEWAY_SOCKET" --native-dir "$PEARL_NATIVE_DIR" --work-dir runs
+```
 
 ---
 
@@ -31,7 +66,7 @@
 - **低开销承诺与准备**：`src/analytic_fast.cuh` 提供融合 6 层 Merkle 承诺与常量缓存行准备（单题开销 `~58–70 ms` / `< 0.20%`）。
 - **256-bit 种子绑定的周期低功耗操作数 (`eco-k6` / `eco-k4`)**：将每题独立的 32 字节 `plan.seed` 映射为 `A`/`B` 双方 `col 192..447`（`±4`）上的保范数符号翻转，保持 `L2` 范数、`peak=122`、`col 0..191` 累加器锚点与 `A·B` 逐对符号抵消完全不变；即使网关或矿池在整块期间持续下发同一个 76 字节 `proposed_header`（无 extranonce），每次尝试仍生成完全独立的 `(H_A, H_B, seed_a, seed_b)` 与票面空间，无需同 header 空转等待，多卡/多矿工也不撞车（`getMiningInfo` 断线自动重连一次，`submitPlainProof` 严格只发一次）。若需传统每元素随机 XOF，仍可选用 `stock-k6` / `testnet2`。
 - **纯 CPU `.cut` 检查点开叶**：`testnet2` 与全部 `16×96` 预设在 `mine` / `pool` 模式下默认开启 `PEARL_PROOF_CHECKPOINTS=1`（可设 `0` 关闭），生成 `PlainProofV4`（`0.56–0.84 MiB`，上限 `4 MiB`）仅需 **`23–40 ms`** 且零显存占用。
-- **轻量 Stratum V4 矿池客户端 (`stratum_miner.py`)**：纯 Python 标准库实现（`fp8miner.py pool`），支持 `stratum+tcp://` / `stratum+ssl://` 及 `--proxy`（`http://`、`socks5://`、`socks5h://`），按矿池下发 `target` / `share_bits` 筛票（保持 76 字节区块头原样不改），后台监听 `mining.notify`（仅在高度或 `prev_hash` 切换时丢弃在途题，同高度 `job_id` 刷新不丢单），单题多 share 逐一纯 CPU `.cut` 开叶提交，默认 `gzip` 压缩（`eco-k6` / `eco-k4` 证明 `~878 KB -> ~8.3 KB` / `~586 KB -> ~6.9 KB`，可用 `--no-gzip` 关闭），断线指数退避重连且不重发未确认提交。
+- **轻量 Stratum V4 矿池客户端 (`stratum_miner.py`)**：纯 Python 标准库实现（`fp8miner.py pool`，`TCP_NODELAY` + `SO_KEEPALIVE`），支持 `stratum+tcp://` / `stratum+ssl://`、`mining.set_target` 及 `--proxy`（`http://`、`socks5://`、`socks5h://`），按矿池下发 `target` / `share_bits` 筛票（保持 76 字节区块头原样不改）。在 `.cut` 纯 CPU 检查点模式下自动启用 `--stream-hits` + `--cancel-file`：GPU 侧通过双槽 `cudaEventBlockingSync` + 非阻塞 `copy_stream` + pinned host 缓冲零气泡流水线逐条带（`3,584`/`5,120` 行）吐出候选票并懒发布 `roots.bin.cut`，后台线程立即纯 CPU 开叶并 `gzip` 压缩提交（`eco-k6` / `eco-k4` 证明 `~878 KB -> ~8.3 KB` / `~586 KB -> ~6.9 KB`，可用 `--no-gzip` 关闭），GPU 不停顿且命中/中断后 VRAM 缓冲池保持常驻；仅在高度或 `prev_hash` 切换（或断线 / `code 21` / 达到 `--max-shares`）时写入取消文件即时中断，同高度 `job_id` 刷新不中断不丢单；断线指数退避重连且不重发未确认提交。
 - **静态运行库构建**：`build.sh` 支持 `PEARL_STATIC_CXX=1` 静态链接 `libstdc++` / `libgcc`（CUDA Runtime 默认静态链接）。
 
 ### 内核资源占用 / `cuobjdump` (`w=96`)

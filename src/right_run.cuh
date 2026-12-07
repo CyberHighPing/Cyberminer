@@ -10,6 +10,27 @@ inline bool sync_cache_ea_enabled() {
     return raw && (!std::strcmp(raw,"1") || !std::strcmp(raw,"on") || !std::strcmp(raw,"true"));
 }
 
+inline std::string hex_encode(const void* data,size_t bytes) {
+    static constexpr char digits[]="0123456789abcdef";
+    const auto* p=static_cast<const unsigned char*>(data);
+    std::string out(bytes*2,'\0');
+    for(size_t i=0;i<bytes;++i) {
+        out[2*i]=digits[p[i]>>4];
+        out[2*i+1]=digits[p[i]&0x0f];
+    }
+    return out;
+}
+
+template<class T> struct PinnedHost {
+    T* ptr=nullptr;
+    explicit PinnedHost(size_t count) {
+        if(count) CUDA(cudaHostAlloc(&ptr,count*sizeof(T),cudaHostAllocDefault));
+    }
+    ~PinnedHost() { if(ptr) cudaFreeHost(ptr); }
+    PinnedHost(const PinnedHost&)=delete;
+    PinnedHost& operator=(const PinnedHost&)=delete;
+};
+
 inline int run(const Options& o,WorkerBufferCache* pool) {
     constexpr int window_m=4096,batch=4096;
     const bool wide=o.h==16&&(o.w==48||o.w==96);
@@ -191,12 +212,200 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
     }
     size_t blocked_batches=0,early_batches=0;
     double requested_sleep_s=0;
+    const bool live_mode=o.stream_hits || !o.cancel_file.empty();
+    bool aborted=false,published_roots=false,published_cut=false;
+    size_t streamed_hits=0;
+    pearl_ticket::Index checked_tiles=0;
+    std::uint64_t checked_cells=0;
+    auto is_cancelled=[&]() -> bool {
+        return !o.cancel_file.empty() && ::access(o.cancel_file.c_str(),F_OK)==0;
+    };
+    auto ensure_live_roots=[&]() {
+        if(roots.same_destination(output))throw std::invalid_argument("root receipt and ticket output must be distinct");
+        if(cuts && !published_cut) {
+            paired_output::File checkpoint(o.roots_out+".cut");
+            if(checkpoint.same_destination(roots)||checkpoint.same_destination(output))
+                throw std::invalid_argument("checkpoint output must have a distinct pathname");
+            job.write_cut(checkpoint.file,state,cut_data);
+            checkpoint.seal();checkpoint.preflight();checkpoint.publish();checkpoint.confirm();
+            published_cut=true;
+        }
+        if(!published_roots) {
+            roots.seal();roots.preflight();roots.publish();roots.confirm();
+            published_roots=true;
+        }
+    };
+    auto emit_live_hits=[&](const pearl_ticket::Hit* items,size_t n) {
+        if(!n)return;
+        if(o.stream_hits) {
+            ensure_live_roots();
+            for(size_t j=0;j<n;++j) {
+                std::cout<<"{\"event\":\"hit\",\"tile\":"<<items[j].tile
+                         <<",\"fold\":\""<<hex_encode(items[j].fold,sizeof(items[j].fold))
+                         <<"\",\"digest\":\""<<hex_encode(items[j].digest,sizeof(items[j].digest))
+                         <<"\"}\n";
+            }
+            std::cout.flush();
+        }
+        streamed_hits+=n;
+    };
     size_t cache_bytes=0;
     {
         const bool pin_b_l2 = (b_bytes <= size_t(dev.persistingL2CacheMaxSize));
         CacheWindow cache(pin_b_l2?b:a,pin_b_l2?b_bytes:stage_bytes,dev);cache_bytes=cache.bytes();
         column_stream::DrainOnError drain{nullptr};
-        if(queue_slots>1 || wide || single_paired) {
+        if(live_mode && (queue_slots>1 || wide || single_paired)) {
+            struct LiveSlot {
+                Event start_ev,prep_ev;
+                Event done_ev{cudaEventBlockingSync};
+                pearl_ticket::Slab slab{};
+            };
+            const size_t ring_slots=std::min<size_t>(queue_slots,2);
+            std::vector<LiveSlot> ring(ring_slots);
+            FoldStream copy_stream(true);
+            PinnedHost<pearl_ticket::Count> h_count(1);
+            PinnedHost<pearl_ticket::Hit> h_hits(capacity);
+            std::unique_ptr<Plan> replay_matrix;
+            bool f_a_built=false;
+            if(cache_ea){
+                CUDA(pearl_noise::generate_table(fk,0,1,0,o.k,scratch.ptr,nullptr));
+                CUDA(pearl_noise::generate_table(ek,0,0,0,o.m,e_all,nullptr));
+                f_a_built=true;
+            }
+            auto prepare_a=[&](int first,int rows,bool build) {
+                if(cache_ea){
+                    CUDA(left_pack::prepare_cached_analytic(128,a,rows,o.k,job.generator_seed(),e_all+size_t(first)*32,scratch.ptr,meta_a+first,nullptr));
+                }else if(packed){
+                    CUDA(left_pack::prepare(128,cache_a,a,stage_bytes,rows,o.k,first,ek,fk,job.generator_seed(),batch,
+                                      cache_a?raw_a+size_t(first)*o.k:nullptr,cache_a?size_t(rows)*o.k:0,
+                                      scratch.ptr,noise_bytes,meta_a+first,invalid.ptr,nullptr,build,cache_a));
+                }else{
+                    CUDA(prep_inputs::prepare(mode,a,rows,o.k,0,first,ek,fk,job.generator_seed(),batch,scratch.ptr,noise_bytes,meta_a+first,invalid.ptr,build,nullptr));
+                }
+            };
+            auto replay=[&](const pearl_ticket::Slab& slab,pearl_ticket::Hit* ticket_area,pearl_ticket::Count* counter,auto&& emit) {
+                const int first=int(slab.tile_row0*o.h),rows=int(slab.tile_rows*o.h);
+                if(!replay_matrix){
+                    replay_matrix=std::make_unique<Plan>(packed,pair_columns);
+                    if(wide || single_paired)replay_matrix->certify_native(meta_a,size_t(o.m)+o.n,o.k,folded,desired_fold,wide10240);
+                }
+                if(!packed)job.regenerate_a(a,stage_bytes,first,rows,nullptr);
+                prepare_a(first,rows,!f_a_built && !cache_ea);
+                f_a_built=true;
+                if(wide)replay_matrix->run_wide_ticket(o.w,true,a,b,folded,o.k,rows,o.n,first,wire.job,nullptr,nullptr,0);
+                else if(single_paired)replay_matrix->run_reg(1,a,b,folded,o.k,rows,o.n,first,wire.job,nullptr,nullptr,0);
+                else replay_matrix->run(a,b,folded,o.k,rows,o.n);
+                CUDA(pearl_ticket::filter_slab(folded,slab,wire.job,ticket_area,counter,capacity,nullptr,emit));
+                replayed_cells+=std::uint64_t(rows)*o.n;
+            };
+            size_t head=0,tail=0,inflight=0;
+            int first=0;
+            bool launched_any=false;
+            auto launch_next=[&]() {
+                const size_t s=tail;
+                LiveSlot& sl=ring[s];
+                const int rows=std::min(strip,o.m-first);
+                sl.slab=pearl_ticket::Slab{size_t(first/o.h),0,tile_cols,size_t(rows/o.h),tile_cols};
+                CUDA(cudaMemsetAsync(count.ptr+s,0,sizeof(pearl_ticket::Count),nullptr));
+                CUDA(cudaEventRecord(sl.start_ev.value));
+                if(!packed)job.regenerate_a(a,stage_bytes,first,rows,nullptr);
+                prepare_a(first,rows,!launched_any);
+                CUDA(cudaEventRecord(sl.prep_ev.value));
+                pearl_ticket::Hit* dest=hits.ptr+s*capacity;
+                pearl_ticket::Count* counter=count.ptr+s;
+                if(reg_mode){
+                    if(wide)matrix.run_wide_ticket(o.w,false,a,b,folded,o.k,rows,o.n,first,wire.job,
+                                                   reg_mode==2?dest:nullptr,reg_mode==2?counter:nullptr,capacity);
+                    else matrix.run_reg(reg_mode,a,b,folded,o.k,rows,o.n,first,wire.job,
+                                        reg_mode==2?dest:nullptr,reg_mode==2?counter:nullptr,capacity);
+                    ++register_calls;
+                }else{
+                    matrix.run(a,b,folded,o.k,rows,o.n);
+                }
+                if(reg_mode!=2){
+                    const auto tiles=sl.slab.tile_rows*sl.slab.tile_cols;
+                    CUDA(pearl_ticket::launch_range(folded,sl.slab,wire.job,0,tiles,dest,counter,capacity,nullptr));
+                }
+                CUDA(cudaEventRecord(sl.done_ev.value));
+                if(!coverage.append(sl.slab))throw std::runtime_error("overlapping or incomplete row coverage");
+                launched_any=true;
+                first+=rows;
+                ++strips;
+                tail=(tail+1)%ring_slots;
+                ++inflight;
+            };
+            auto retire_head=[&](bool collect_hits) {
+                const size_t s=head;
+                LiveSlot& sl=ring[s];
+                CUDA(cudaEventSynchronize(sl.done_ev.value));
+                ++blocked_batches;
+                float pm=0,gm=0;
+                CUDA(cudaEventElapsedTime(&pm,sl.start_ev.value,sl.prep_ev.value));
+                CUDA(cudaEventElapsedTime(&gm,sl.prep_ev.value,sl.done_ev.value));
+                prepare_seconds+=double(pm)/1000.;
+                gemm_ms+=double(gm);
+                if(collect_hits && is_cancelled()){aborted=true;collect_hits=false;}
+                if(collect_hits){
+                    const auto read_begin=Clock::now();
+                    CUDA(cudaMemcpyAsync(h_count.ptr,count.ptr+s,sizeof(pearl_ticket::Count),
+                                         cudaMemcpyDeviceToHost,copy_stream.value));
+                    CUDA(cudaStreamSynchronize(copy_stream.value));
+                    const pearl_ticket::Count cnt=*h_count.ptr;
+                    if(cnt>sl.slab.tile_rows*sl.slab.tile_cols)throw std::runtime_error("invalid ticket count");
+                    if(cnt>0){
+                        auto accept_checked=[&](const pearl_ticket::Hit* records,size_t n) {
+                            if(n!=cnt)throw std::runtime_error("inconsistent replayed ticket count");
+                            for(size_t j=0;j<n;++j){
+                                const auto row=records[j].tile/sl.slab.full_tile_cols;
+                                const auto col=records[j].tile%sl.slab.full_tile_cols;
+                                if(row<sl.slab.tile_row0||row-sl.slab.tile_row0>=sl.slab.tile_rows||
+                                   col<sl.slab.tile_col0||col-sl.slab.tile_col0>=sl.slab.tile_cols||
+                                   (j&&records[j-1].tile>=records[j].tile))
+                                    throw std::runtime_error("unexpected ticket location");
+                            }
+                            order.append(0,records,n);
+                            emit_live_hits(records,n);
+                        };
+                        if(cnt>capacity){
+                            // Wait for any subsequent in-flight strip before replaying on stream 0.
+                            CUDA(cudaStreamSynchronize(nullptr));
+                            replay(sl.slab,hits.ptr+s*capacity,count.ptr+s,accept_checked);
+                            ++replayed_slabs;
+                        }else{
+                            CUDA(cudaMemcpyAsync(h_hits.ptr,hits.ptr+s*capacity,size_t(cnt)*sizeof(pearl_ticket::Hit),
+                                                 cudaMemcpyDeviceToHost,copy_stream.value));
+                            CUDA(cudaStreamSynchronize(copy_stream.value));
+                            std::sort(h_hits.ptr,h_hits.ptr+cnt,
+                                      [](const pearl_ticket::Hit& x,const pearl_ticket::Hit& y){return x.tile<y.tile;});
+                            accept_checked(h_hits.ptr,size_t(cnt));
+                        }
+                    }
+                    filter_seconds+=std::chrono::duration<double>(Clock::now()-read_begin).count();
+                    checked_tiles+=sl.slab.tile_rows*sl.slab.tile_cols;
+                    checked_cells+=std::uint64_t(sl.slab.tile_rows*o.h)*o.n;
+                    ++filter_batches;
+                }
+                head=(head+1)%ring_slots;
+                --inflight;
+            };
+            if(is_cancelled()){
+                aborted=true;
+            }else{
+                while(first<o.m && inflight<ring_slots){
+                    if(is_cancelled()){aborted=true;break;}
+                    launch_next();
+                }
+                while(inflight>0){
+                    if(!aborted && is_cancelled())aborted=true;
+                    retire_head(!aborted);
+                    if(!aborted && first<o.m){
+                        if(is_cancelled())aborted=true;
+                        else launch_next();
+                    }
+                }
+            }
+            if(aborted)CUDA(cudaStreamSynchronize(nullptr));
+        }else if(queue_slots>1 || wide || single_paired) {
             struct StripTimes {Event start,raw,prepared,matrix,filtered;};
             Event parked_completion(cudaEventBlockingSync);
             double previous_seconds_per_row=0,older_seconds_per_row=0;
@@ -342,6 +551,7 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
             }
         }else
         for(int first=0;first<o.m;first+=strip){
+            if(live_mode && is_cancelled()){aborted=true;break;}
             const int rows=std::min(strip,o.m-first);
             CUDA(cudaEventRecord(prep_start.value));
             if(!packed){
@@ -367,10 +577,13 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
             if(!coverage.append(slab))throw std::runtime_error("overlapping or incomplete row coverage");
             begin=Clock::now();
             CUDA(pearl_ticket::filter_slab(folded,slab,wire.job,hits.ptr,count.ptr,capacity,nullptr,
-                 [&](const pearl_ticket::Hit* rec,size_t n){if(n)order.append(0,rec,n);}));
+                 [&](const pearl_ticket::Hit* rec,size_t n){if(n){order.append(0,rec,n);if(live_mode)emit_live_hits(rec,n);}}));
             filter_seconds+=std::chrono::duration<double>(Clock::now()-begin).count();
+            checked_tiles+=slab.tile_rows*slab.tile_cols;
+            checked_cells+=std::uint64_t(rows)*o.n;
             ++strips;
         }
+        if(aborted)CUDA(cudaStreamSynchronize(nullptr));
         verify_rows();
         if(b_ev_used){
             float bms=0;CUDA(cudaEventElapsedTime(&bms,s_b0,s_b1));
@@ -378,29 +591,42 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
             prepare_seconds+=b_prep_seconds;
         }
     }
-    if(!coverage.complete()||matrix.cells()!=std::uint64_t(o.m)*o.n)throw std::runtime_error("incomplete dense work");
-    order.emit([&](const auto* items,size_t n){wire.append(output.file,items,n);});
-    wire.finish(output.file,coverage);
-    if(cuts && wire.hits()) {
-        paired_output::File checkpoint(o.roots_out+".cut");
-        if(checkpoint.same_destination(roots)||checkpoint.same_destination(output))
-            throw std::invalid_argument("checkpoint output must have a distinct pathname");
-        job.write_cut(checkpoint.file,state,cut_data);
-        checkpoint.seal();checkpoint.preflight();checkpoint.publish();checkpoint.confirm();
+    if(!aborted){
+        if(!coverage.complete()||matrix.cells()!=std::uint64_t(o.m)*o.n)throw std::runtime_error("incomplete dense work");
+        order.emit([&](const auto* items,size_t n){wire.append(output.file,items,n);});
+        wire.finish(output.file,coverage);
+        if(cuts && wire.hits() && !published_cut) {
+            paired_output::File checkpoint(o.roots_out+".cut");
+            if(checkpoint.same_destination(roots)||checkpoint.same_destination(output))
+                throw std::invalid_argument("checkpoint output must have a distinct pathname");
+            job.write_cut(checkpoint.file,state,cut_data);
+            checkpoint.seal();checkpoint.preflight();checkpoint.publish();checkpoint.confirm();
+            published_cut=true;
+        }
+        if(!published_roots){
+            paired_output::finish(roots,output);
+        }else{
+            output.seal();output.preflight();output.publish();output.confirm();
+        }
     }
-    paired_output::finish(roots,output);
-    if(owner&&!wire.hits()){
+    const bool keep_pool=(!wire.hits() && !streamed_hits) || cuts!=nullptr;
+    if(owner && keep_pool){
         owner->ptrs={arena.detach(),raw.detach(),scratch.detach(),nullptr,nullptr,nullptr,hits.detach(),count.detach(),invalid.detach(),nullptr};
         pool->keep(std::move(layout),false,explicit_bytes,std::move(owner));
     }else{invalid.reset();count.reset();hits.reset();raw.reset();scratch.reset();arena.reset();}
     const double wall=std::chrono::duration<double>(Clock::now()-start).count();
-    const auto macs=matrix.cells()*o.k;
-    const auto windows=matrix.cells()/(std::uint64_t(window_m)*window_n);
+    const auto reported_cells=aborted?checked_cells:matrix.cells();
+    const auto reported_tiles=aborted?checked_tiles:coverage.scanned();
+    const auto macs=reported_cells*o.k;
+    const auto windows=reported_cells/(std::uint64_t(window_m)*window_n);
+    const auto reported_hits=aborted?pearl_ticket::Index(streamed_hits):wire.hits();
+    const double kernel_rate=gemm_ms>0.0?double(matrix.cells()*o.k)/gemm_ms/1e9:0.0;
+    const double wall_rate=wall>0.0?double(macs)/wall/1e12:0.0;
     std::cout<<std::setprecision(10)<<"{\"device\":\""<<dev.name<<"\",\"mode\":\"native_job\",\"variant\":\""<<o.variant
              <<"\",\"m\":"<<o.m<<",\"n\":"<<o.n<<",\"k\":"<<o.k<<",\"tile_h\":"<<o.h<<",\"tile_w\":"<<o.w
              <<",\"rows_per_pass\":"<<window_m<<",\"cols_per_pass\":"<<window_n<<",\"k_per_pass\":"<<o.k<<",\"row_pitch_bytes\":"<<o.k
              <<",\"resident_operands\":false,\"streamed_b\":false,\"streamed_a\":true,\"resident_operand\":\"B\",\"sparse_filter\":true,\"deferred_filter\":true"
-             <<",\"overlapped_fold\":false,\"coalesced_fold\":false,\"gemm_includes_fold\":true,\"threshold_hits\":"<<wire.hits()<<",\"tiles\":"<<coverage.scanned()
+             <<",\"overlapped_fold\":false,\"coalesced_fold\":false,\"gemm_includes_fold\":true,\"threshold_hits\":"<<reported_hits<<",\"tiles\":"<<reported_tiles
              <<",\"passes\":"<<windows<<",\"fused_stream_calls\":"<<windows<<",\"buffer_pool_warm\":"<<(meter.warm?"true":"false")
              <<",\"buffer_pool_before_bytes\":"<<retained<<",\"explicit_gpu_bytes\":"<<explicit_bytes<<",\"fold_buffer_bytes\":"<<folded_bytes
              <<",\"b_commit_mode\":\"panel\",\"b_commit_panel_bytes\":"<<std::min<size_t>(b_bytes,pearl_panel_b::panel_limit)
@@ -408,11 +634,11 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
              <<",\"free_before_buffers\":"<<free_before<<",\"free_after_buffers\":"<<free_after<<",\"device_total_bytes\":"<<total
              <<",\"generate_commit_s\":"<<commits<<",\"regenerate_b_s\":0,\"regenerate_a_s\":"<<regen_seconds<<",\"noise_quantize_s\":"<<prepare_seconds
              <<",\"preload_s\":"<<commits+prepare_seconds+regen_seconds<<",\"ticket_wall_s\":"<<filter_seconds
-             <<",\"gemm_ms\":"<<gemm_ms<<",\"fold_ms\":0,\"scan_wall_s\":"<<wall<<",\"kernel_tmac_s\":"<<double(macs)/gemm_ms/1e9
-             <<",\"scan_equivalent_th_s\":"<<double(macs)/wall/1e12<<",\"cublaslt_calls\":0,\"cublaslt_attempts\":0,\"cublaslt_fallback_calls\":0"
+             <<",\"gemm_ms\":"<<gemm_ms<<",\"fold_ms\":0,\"scan_wall_s\":"<<wall<<",\"kernel_tmac_s\":"<<kernel_rate
+             <<",\"scan_equivalent_th_s\":"<<wall_rate<<",\"cublaslt_calls\":0,\"cublaslt_attempts\":0,\"cublaslt_fallback_calls\":0"
              <<",\"cutlass_fallback_calls\":0,\"native_fallback_calls\":0,\"cublaslt_workspace_bytes\":0,\"raw_product_buffer_bytes\":0"
              <<",\"arena_bytes\":"<<arena_bytes<<",\"job_scratch_bytes\":"<<scratch_bytes<<",\"filter_counter_bytes\":"<<extra
-             <<",\"physical_matrix_kernel_launches\":"<<matrix.launches()<<",\"computed_output_cells\":"<<matrix.cells()
+             <<",\"physical_matrix_kernel_launches\":"<<matrix.launches()<<",\"computed_output_cells\":"<<reported_cells
              <<",\"B_reuse_grid_N\":"<<direct_main::selected_grid()<<",\"A_strip_M_ctas\":"<<strip/256
              <<",\"batch_wait_mode\":\""<<(queue_slots<=1?"off":wait_mode==BatchWait::block?"block":wait_mode==BatchWait::early?"early85":"spin")<<"\""
              <<",\"batch_blocking_waits\":"<<blocked_batches<<",\"batch_early_sleeps\":"<<early_batches<<",\"batch_requested_sleep_s\":"<<requested_sleep_s
@@ -444,7 +670,9 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
              <<",\"noise_f_tables_built\":2,\"rect_fold_kernel\":\"fused\""
              <<",\"operand_mode\":\""<<pearl_jobgen::operand_mode_name(operand_mode)<<"\""
              <<",\"wide_kernel\":\""<<wk_name<<"\""
-             <<",\"b_prep_s\":"<<b_prep_seconds<<"}\n";
+             <<",\"b_prep_s\":"<<b_prep_seconds
+             <<(live_mode?(aborted?",\"aborted\":true":",\"aborted\":false"):"")
+             <<"}\n";
     return 0;
 }
 }
