@@ -974,7 +974,7 @@ __global__ __launch_bounds__(384, 1) void scan_wide_tickets_s3_ovl10(
         const __grid_constant__ CUtensorMap a, const __grid_constant__ CUtensorMap b,
         int m, int n, int k, int fold_cols, int first_tile_row,
         const __grid_constant__ pearl_ticket::Job job, pearl_ticket::Hit* hits,
-        pearl_ticket::Count* counts, size_t capacity, int first_tile_col, int swizzle) {
+        pearl_ticket::Count* counts, size_t capacity, int first_tile_col, int swizzle, int pref_b) {
     constexpr int S = 3;
     constexpr int column_groups = 96 / TicketWidth;
     constexpr int ep_words_per_slot = 8 * 4 * column_groups * 16;
@@ -1001,19 +1001,24 @@ __global__ __launch_bounds__(384, 1) void scan_wide_tickets_s3_ovl10(
                 const int k_div_128 = k >> 7;
                 const int k_div_256 = k >> 8;
                 int p_phase = 1;
+                const int cstride = swizzle_col_stride(swizzle);
 #pragma unroll 1
                 for (int t = 0; t < n_tiles; ++t) {
                     const int tile_idx = map_tile_idx(t, int(blockIdx.x), int(gridDim.x), gm, gn, swizzle);
-                    const int ya0 = (tile_idx % gm) * tile_m * k_div_128;
-                    const int yb0 = (tile_idx / gm) * tile_n * k_div_256;
+                    const int trow = tile_idx % gm;
+                    const int tcol = tile_idx / gm;
+                    const int ya0 = trow * tile_m * k_div_128;
+                    const int yb0 = tcol * tile_n * k_div_256;
+                    const int pf_act = (trow == 0) ? pref_b : 0;
+                    const int yb_next = (pf_act && (tcol + cstride < gn)) ? ((tcol + cstride) * tile_n * k_div_256) : -1;
 #pragma unroll 1
                     for (int step = 0; step < steps; step += 3) {
                         wait_barrier(empty + 0, p_phase);
-                        tma_issue_slot(a, b, ring, ready + 0, step, ya0, yb0);
+                        tma_issue_slot_pf(a, b, ring, ready + 0, step, steps, ya0, yb0, pf_act, yb_next);
                         wait_barrier(empty + 1, p_phase);
-                        tma_issue_slot(a, b, ring + stage_bytes, ready + 1, step + 1, ya0, yb0);
+                        tma_issue_slot_pf(a, b, ring + stage_bytes, ready + 1, step + 1, steps, ya0, yb0, pf_act, yb_next);
                         wait_barrier(empty + 2, p_phase);
-                        tma_issue_slot(a, b, ring + 2 * stage_bytes, ready + 2, step + 2, ya0, yb0);
+                        tma_issue_slot_pf(a, b, ring + 2 * stage_bytes, ready + 2, step + 2, steps, ya0, yb0, pf_act, yb_next);
                         p_phase ^= 1;
                     }
                 }
@@ -1116,7 +1121,7 @@ __global__ __launch_bounds__(384, 1) void scan_wide_tickets_s3_zb_ovl10(
         const __grid_constant__ CUtensorMap a, const __grid_constant__ CUtensorMap b,
         int m, int n, int k, int fold_cols, int first_tile_row,
         const __grid_constant__ pearl_ticket::Job job, pearl_ticket::Hit* hits,
-        pearl_ticket::Count* counts, size_t capacity, int first_tile_col, int swizzle) {
+        pearl_ticket::Count* counts, size_t capacity, int first_tile_col, int swizzle, int pref_b) {
     constexpr int S = 3;
     constexpr int column_groups = 96 / TicketWidth;
     constexpr int ep_words_per_slot = 8 * 4 * column_groups * 16;
@@ -1143,19 +1148,24 @@ __global__ __launch_bounds__(384, 1) void scan_wide_tickets_s3_zb_ovl10(
                 const int k_div_128 = k >> 7;
                 const int k_div_256 = k >> 8;
                 int p_phase = 1;
+                const int cstride = swizzle_col_stride(swizzle);
 #pragma unroll 1
                 for (int t = 0; t < n_tiles; ++t) {
                     const int tile_idx = map_tile_idx(t, int(blockIdx.x), int(gridDim.x), gm, gn, swizzle);
-                    const int ya0 = (tile_idx % gm) * tile_m * k_div_128;
-                    const int yb0 = (tile_idx / gm) * tile_n * k_div_256;
+                    const int trow = tile_idx % gm;
+                    const int tcol = tile_idx / gm;
+                    const int ya0 = trow * tile_m * k_div_128;
+                    const int yb0 = tcol * tile_n * k_div_256;
+                    const int pf_act = (trow == 0) ? pref_b : 0;
+                    const int yb_next = (pf_act && (tcol + cstride < gn)) ? ((tcol + cstride) * tile_n * k_div_256) : -1;
 #pragma unroll 1
                     for (int step = 0; step < steps; step += 3) {
                         wait_barrier(empty + 0, p_phase);
-                        tma_issue_slot(a, b, ring, ready + 0, step, ya0, yb0);
+                        tma_issue_slot_pf(a, b, ring, ready + 0, step, steps, ya0, yb0, pf_act, yb_next);
                         wait_barrier(empty + 1, p_phase);
-                        tma_issue_slot(a, b, ring + stage_bytes, ready + 1, step + 1, ya0, yb0);
+                        tma_issue_slot_pf(a, b, ring + stage_bytes, ready + 1, step + 1, steps, ya0, yb0, pf_act, yb_next);
                         wait_barrier(empty + 2, p_phase);
-                        tma_issue_slot(a, b, ring + 2 * stage_bytes, ready + 2, step + 2, ya0, yb0);
+                        tma_issue_slot_pf(a, b, ring + 2 * stage_bytes, ready + 2, step + 2, steps, ya0, yb0, pf_act, yb_next);
                         p_phase ^= 1;
                     }
                 }

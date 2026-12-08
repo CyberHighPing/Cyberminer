@@ -299,6 +299,7 @@ def add_native_options(parser):
 STREAM_ROWS = 4096
 STREAM_COLS = 16384
 WIDE_STREAM_COLS = 49152
+L2B_STREAM_COLS = 6912
 FUSED_STREAM_VARIANT = "sm120-fused-stream"
 STREAM_VARIANTS = ("cublaslt-verified-pipeline", "cutlass120-coop-swizzle-pipeline", FUSED_STREAM_VARIANT)
 
@@ -308,6 +309,9 @@ FAST_GEOMETRY = (1044480, 540672, 13312, 16, 32)
 TESTNET2_GEOMETRY = (131072, 131072, 16384, 16, 32)
 ECO_GEOMETRY = (1024000, 589824, 6144, 16, 96)
 ECO_K4_GEOMETRY = (1536000, 589824, 4096, 16, 96)
+ECO_K3_GEOMETRY = (1064960, 589824, 3072, 16, 96)
+ECO_K2_GEOMETRY = (1474560, 589824, 2048, 16, 96)
+ECO_L2B_GEOMETRY = (1048576, 552960, 3072, 16, 96)
 TESTNET2_ECO_GEOMETRY = (131072, 147456, 6144, 16, 96)
 GEOMETRIES = {
     "throughput": FAST_GEOMETRY,
@@ -315,6 +319,10 @@ GEOMETRIES = {
     "eco": ECO_GEOMETRY,
     "speed": ECO_GEOMETRY,
     "eco-k4": ECO_K4_GEOMETRY,
+    "eco-k3": ECO_K3_GEOMETRY,
+    "eco-k2": ECO_K2_GEOMETRY,
+    "eco-810": ECO_K3_GEOMETRY,
+    "eco-l2b": ECO_L2B_GEOMETRY,
     "stock-k6": ECO_GEOMETRY,
     "testnet2-eco": TESTNET2_ECO_GEOMETRY,
 }
@@ -340,13 +348,17 @@ WIDE_BASE_SETTINGS = {
     "PEARL_REG_TICKETS": "control-hash",
     "PEARL_PAIRED_K32": "2",
 }
-WIDE_PRESETS = ("eco", "speed", "eco-k4", "stock-k6", "testnet2-eco")
+WIDE_PRESETS = ("eco", "speed", "eco-k4", "eco-k3", "eco-k2", "eco-810", "eco-l2b", "stock-k6", "testnet2-eco")
 PRESET_SETTINGS = {
     "throughput": {**FAST_SETTINGS, "PEARL_OPERAND_MODE": "stock"},
     "testnet2": {**FAST_SETTINGS, "PEARL_OPERAND_MODE": "stock"},
     "eco": {**WIDE_BASE_SETTINGS, "PEARL_ROW_STRIP": "3584", "PEARL_OPERAND_MODE": "eco-k6", "PEARL_WIDE_KERNEL": "s3"},
     "speed": {**WIDE_BASE_SETTINGS, "PEARL_ROW_STRIP": "3584", "PEARL_OPERAND_MODE": "eco-k6", "PEARL_WIDE_KERNEL": "s3-zb"},
-    "eco-k4": {**WIDE_BASE_SETTINGS, "PEARL_ROW_STRIP": "5120", "PEARL_OPERAND_MODE": "eco-k4", "PEARL_WIDE_KERNEL": "s2"},
+    "eco-k4": {**WIDE_BASE_SETTINGS, "PEARL_ROW_STRIP": "6144", "PEARL_OPERAND_MODE": "eco-k4", "PEARL_WIDE_KERNEL": "s2", "PEARL_TILE_SWIZZLE": "5", "PEARL_B_PREFETCH": "3", "PEARL_TMA_L2_PROMO": "128"},
+    "eco-k3": {**WIDE_BASE_SETTINGS, "PEARL_ROW_STRIP": "8192", "PEARL_OPERAND_MODE": "eco-k3", "PEARL_WIDE_KERNEL": "s3", "PEARL_TILE_SWIZZLE": "5", "PEARL_B_PREFETCH": "3", "PEARL_TMA_L2_PROMO": "128"},
+    "eco-k2": {**WIDE_BASE_SETTINGS, "PEARL_ROW_STRIP": "12288", "PEARL_OPERAND_MODE": "eco-k2", "PEARL_WIDE_KERNEL": "s2", "PEARL_TILE_SWIZZLE": "5", "PEARL_B_PREFETCH": "3", "PEARL_TMA_L2_PROMO": "128"},
+    "eco-810": {**WIDE_BASE_SETTINGS, "PEARL_ROW_STRIP": "8192", "PEARL_OPERAND_MODE": "eco-k3", "PEARL_WIDE_KERNEL": "s3", "PEARL_TILE_SWIZZLE": "5", "PEARL_B_PREFETCH": "3", "PEARL_TMA_L2_PROMO": "128"},
+    "eco-l2b": {**WIDE_BASE_SETTINGS, "PEARL_OPERAND_MODE": "eco-k3", "PEARL_WIDE_KERNEL": "s3-zb", "PEARL_L2B_FUSED": "6912", "PEARL_L2B_RING": "3"},
     "stock-k6": {**WIDE_BASE_SETTINGS, "PEARL_ROW_STRIP": "3584", "PEARL_OPERAND_MODE": "stock", "PEARL_WIDE_KERNEL": "s3"},
     "testnet2-eco": {**WIDE_BASE_SETTINGS, "PEARL_ROW_STRIP": "3584", "PEARL_OPERAND_MODE": "eco-k6", "PEARL_WIDE_KERNEL": "s3"},
 }
@@ -355,6 +367,8 @@ _FAST_TAIL_SHAPES = (
     TESTNET2_GEOMETRY[2:],
     ECO_GEOMETRY[2:],
     ECO_K4_GEOMETRY[2:],
+    ECO_K3_GEOMETRY[2:],
+    ECO_K2_GEOMETRY[2:],
 )
 
 
@@ -373,23 +387,47 @@ def normalize_operand_mode(value):
         return "eco-k6"
     if value in ("eco-k4", "v25_k4_intra1_b14"):
         return "eco-k4"
+    if value == "eco-k3":
+        return "eco-k3"
+    if value == "eco-k2":
+        return "eco-k2"
     raise ValueError(f"unsupported operand mode: {value}")
 
 
-def preset_cols(dims):
-    return WIDE_STREAM_COLS if dims[4] in (48, 96) else STREAM_COLS
+def preset_is_l2b(args):
+    if getattr(args, "fast_profile", False):
+        preset = getattr(args, "preset", None)
+        if preset in PRESET_SETTINGS:
+            raw = PRESET_SETTINGS[preset].get("PEARL_L2B_FUSED", "")
+            return bool(raw and raw not in ("0", "off"))
+    raw = os.environ.get("PEARL_L2B_FUSED", "")
+    return bool(raw and raw not in ("0", "off"))
+
+
+def preset_cols(dims, preset=None):
+    if preset == "eco-l2b":
+        return L2B_STREAM_COLS
+    if dims[4] in (48, 96):
+        if dims[1] % WIDE_STREAM_COLS != 0 and dims[1] % L2B_STREAM_COLS == 0:
+            return L2B_STREAM_COLS
+        return WIDE_STREAM_COLS
+    return STREAM_COLS
 
 
 def preset_strip(args, dims):
     preset = getattr(args, "preset", None)
     _, _, k, _, w = dims
     if w in (48, 96):
-        if preset in PRESET_SETTINGS:
+        if preset in PRESET_SETTINGS and "PEARL_ROW_STRIP" in PRESET_SETTINGS[preset]:
             return int(PRESET_SETTINGS[preset]["PEARL_ROW_STRIP"])
         if k == 6144:
             return 3584
         if k == 4096:
-            return 5120
+            return 6144
+        if k == 3072:
+            return 8192
+        if k == 2048:
+            return 12288
     return getattr(args, "strip_rows", FAST_STRIP_ROWS)
 
 
@@ -418,10 +456,11 @@ def scanner_environment(args):
 def streamed_variant(args, dims):
     m,n,k,h,w = dims
     if getattr(args, "fast_profile", False):
-        cols = preset_cols(dims)
+        preset = getattr(args, "preset", None)
+        cols = preset_cols(dims, preset)
         if ((k,h,w) not in _FAST_TAIL_SHAPES
                 or m <= 0 or n <= 0 or m % STREAM_ROWS or n % cols):
-            raise ValueError("the 8 GB presets require aligned 4096x16384 (16x32) or 4096x49152 (16x96) windows")
+            raise ValueError("the 8 GB presets require aligned 4096x16384 (16x32), 4096x49152 (16x96), or 4096x6912 (eco-l2b) windows")
         return FUSED_STREAM_VARIANT
     tile_supported = (h,w) == (16,32) or ((h,w) == (16,16) and k == 16384)
     if (m < STREAM_ROWS or n < STREAM_COLS or m % STREAM_ROWS or n % STREAM_COLS

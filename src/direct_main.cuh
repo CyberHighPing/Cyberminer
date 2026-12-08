@@ -5,6 +5,7 @@
 #include "sm120_primitives.cuh"
 #include "ticket_filter.cuh"
 #include "reg_hash.cuh"
+#include "left_pack.cuh"
 #include <algorithm>
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -264,6 +265,7 @@ template<int L,int W,int Order=0,int Fold=0,bool PairColumns=false> __global__ _
 #include "reg_paired_k32.cuh"
 #include "wide_tickets.cuh"
 #include "wide_tickets_sm120.cuh"
+#include "wide_l2b_sm120.cuh"
 
 // Wide-ticket kernel selection: 0=ref, 1=auto, 11=s2, 36=s3, 43=s3-zb.
 inline int wide_kernel_setting(){
@@ -373,6 +375,7 @@ class Plan {
     int k_=0;std::size_t calls_=0;
     unsigned reg_configured_=0;
     unsigned wide_configured_=0;
+    unsigned l2b_configured_=0;
     size_t paired_k32_calls_=0;int paired_k32_group_=0;
 public:
     explicit Plan(bool pair_columns=false):pair_columns_(pair_columns){}
@@ -400,7 +403,7 @@ public:
                 wide_configured_|=flag;
             }
             scan_wide_tickets_s3_ovl10<Width><<<blocks,384,smem>>>(
-                left_.map,right_.map,m,n,k,pitch,first/16,job,hits,target,capacity,first_col/Width,tile_swizzle_setting());
+                left_.map,right_.map,m,n,k,pitch,first/16,job,hits,target,capacity,first_col/Width,tile_swizzle_setting(),b_prefetch_setting());
             check_cuda(cudaGetLastError(),"launch wide s3 kernel");
         }else if(eff==43){
             constexpr int tr_1k=(Width==96)?8192:0;
@@ -411,7 +414,7 @@ public:
                 wide_configured_|=flag;
             }
             scan_wide_tickets_s3_zb_ovl10<Width><<<blocks,384,smem>>>(
-                left_.map,right_.map,m,n,k,pitch,first/16,job,hits,target,capacity,first_col/Width,tile_swizzle_setting());
+                left_.map,right_.map,m,n,k,pitch,first/16,job,hits,target,capacity,first_col/Width,tile_swizzle_setting(),b_prefetch_setting());
             check_cuda(cudaGetLastError(),"launch wide s3-zb kernel");
         }else if(eff==11){
             const int smem=2*stage_bytes+ep_smem+16384;
@@ -433,6 +436,31 @@ public:
                 left_.map,right_.map,out,m,n,k,pitch,b,first/16,job,hits,target,capacity,materialize,first_col/Width);
             check_cuda(cudaGetLastError(),"launch wide reference kernel");
         }
+        ++calls_;++paired_k32_calls_;paired_k32_group_=2;
+    }
+    template<int Width>void wide_l2b(Byte* a_ring,const Byte* b_panel,int k,int panel_n,int grid_sms,
+                              const L2bArgs& la,int first_col,int full_fold_cols,
+                              const pearl_ticket::Job& job,pearl_ticket::Hit* hits,pearl_ticket::Count* target,size_t capacity){
+        const int ring_rows=la.ring_slots*la.gm_step*tile_m;
+        if(grid_!=1||panel_n%tile_n||first_col%Width||(la.gm_step*la.gn)%grid_sms||la.ring_slots<2||la.ring_slots>4)
+            throw std::invalid_argument("invalid fused L2-B grid geometry");
+        static const Driver api;
+        left_.bind(api,a_ring,ring_rows,k,tile_m,128);
+        right_.bind(api,b_panel,panel_n,k,tile_n,256);
+        const int eff=resolve_wide_kernel(wide_kernel_setting(),k);
+        if(eff!=43) throw std::invalid_argument("fused L2-B requires s3-zb kernel (K >= 384 and K % 192 == 0)");
+        constexpr int ep_smem=(Width==48)?8192:4096;
+        constexpr int tr_1k=(Width==96)?8192:0;
+        const int smem=3*stage_bytes+ep_smem+tr_1k;
+        const int n_tiles=la.num_strips*((la.gm_step*la.gn)/grid_sms);
+        constexpr unsigned flag=(Width==48)?1u:2u;
+        if(!(l2b_configured_&flag)){
+            check_cuda(cudaFuncSetAttribute(scan_wide_l2b_s3_zb<Width>,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure l2b s3-zb");
+            l2b_configured_|=flag;
+        }
+        scan_wide_l2b_s3_zb<Width><<<grid_sms,384,smem>>>(
+            left_.map,right_.map,k,full_fold_cols,first_col/Width,job,hits,target,capacity,n_tiles,la);
+        check_cuda(cudaGetLastError(),"launch l2b s3-zb");
         ++calls_;++paired_k32_calls_;paired_k32_group_=2;
     }
     template<bool Late>void reg(const Byte* a,const Byte* b,Word* out,int k,int m,int n,int first,bool materialize,

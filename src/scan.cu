@@ -372,8 +372,8 @@ static Options parse(int argc, char** argv) {
             const size_t sep=v.find('x');
             if (sep==std::string::npos) throw std::runtime_error("expected HxW");
             o.h=number(v.substr(0,sep),1,4096); o.w=number(v.substr(sep+1),1,4096);
-        } else if (key=="--rows-per-pass") o.rows=number(v,1,1048576);
-        else if (key=="--cols-per-pass") o.cols=number(v,1,1048576);
+        } else if (key=="--rows-per-pass") o.rows=number(v,1,16777216);
+        else if (key=="--cols-per-pass") o.cols=number(v,1,16777216);
         else if (key=="--k-per-pass") o.ks=number(v,0,65536);
         else if (key=="--row-pad") o.row_pad=number(v,0,4096);
         else if (key=="--device") o.device=number(v,0,256);
@@ -423,7 +423,7 @@ static Options parse(int argc, char** argv) {
                o.variant=="packed64" || o.variant=="packed128";
 #ifdef PEARL_WITH_CUTLASS
     if(o.variant==pearl_fused_stream::name){
-        if(!o.stream_b||o.h!=16||(o.w!=32 && !((o.w==48||o.w==96)&&right_resident::enabled()&&(o.cols==49152||o.cols==36864||(o.cols==o.n&&o.n%192==0)))))throw std::invalid_argument("sm120-fused-stream requires --stream-b and 16x32 tickets");
+        if(!o.stream_b||o.h!=16||(o.w!=32 && !((o.w==48||o.w==96)&&right_resident::enabled()&&(o.cols==49152||o.cols==36864||o.cols==6912||o.cols==3456||(o.cols==o.n&&o.n%192==0)))))throw std::invalid_argument("sm120-fused-stream requires --stream-b and 16x32 tickets");
         known=true;o.ks=o.k;
     }
     if (pearl_cutlass::recognized(o.variant)) { known=true; o.ks=o.k; }

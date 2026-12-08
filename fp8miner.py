@@ -11,13 +11,15 @@ import tempfile
 import time
 
 from cuda_worker import (CHECKPOINT_SETTING, FAST_GEOMETRY, FAST_STRIP_ROWS, FUSED_STREAM_VARIANT,
-                         GEOMETRIES, RTX_5060_STRIP_ROWS, STREAM_COLS, STREAM_ROWS, WIDE_PRESETS,
-                         preset_cols, preset_operand_mode, scanner_session)
+                         GEOMETRIES, L2B_STREAM_COLS, RTX_5060_STRIP_ROWS, STREAM_COLS, STREAM_ROWS,
+                         WIDE_PRESETS, preset_cols, preset_is_l2b, preset_operand_mode, scanner_session)
 from hashrate import RateDisplay
 from native_scan import Plan, scan_plan, synthetic_headers
+from oc_ctrl import (OverclockError, OverclockSession, add_overclock_arguments,
+                     build_overclock_config, query_status as query_oc_status)
 
 BUILD = Path(__file__).resolve().parent / "build"
-VERSION = "v0.3.2"
+VERSION = "v0.4.0"
 
 
 class PublicArgumentParser(argparse.ArgumentParser):
@@ -52,19 +54,31 @@ def arguments(argv=None):
     pool.add_argument("--attempts", type=int, default=0, help="maximum scans, or zero to continue")
     pool.add_argument("--max-shares", type=int, default=0, help="stop after N accepted shares, or zero to continue")
     pool.add_argument("--ancestor-depth", type=int, choices=range(1,5), default=1)
+    commands.add_parser("oc-status", help="print read-only NVIDIA RM physical clocks, rail mask, and offsets (Linux)")
     for command, default in ((bench, None), (mine, "testnet2"), (pool, None)):
         command.add_argument("--no-status", action="store_true", help="hide the live rate lines on stderr")
         command.add_argument("--preset", choices=GEOMETRIES, default=default,
                              help=f"eco/speed/stock-k6 use 1024000x589824x6144 (16x96); "
                                   f"eco-k4 uses 1536000x589824x4096 (16x96); "
+                                  f"eco-k3/eco-810 use 1064960x589824x3072 (16x96, P5 810 MHz tuned); "
+                                  f"eco-k2 uses 1474560x589824x2048 (16x96, 3x smaller proofs); "
+                                  f"eco-l2b uses 1048576x552960x3072 (16x96, zero-DRAM ~23 MB VRAM, 1.49 TH/W low-power); "
                                   f"testnet2-eco uses 131072x147456x6144 (16x96); "
                                   f"throughput/testnet2 keep legacy 16x32 geometries (default: {default or 'device-selected'})")
+        add_overclock_arguments(command)
     parser.set_defaults(fast_profile=True, scanner=BUILD/"pearl-fp8-scan",
                         gpu_prover=BUILD/"pearl-fp8-open", persistent=True, native_dense=True, stream_b=True,
                         defer_filter=True, variant=FUSED_STREAM_VARIANT, k_per_pass=0, hit_capacity=256,
                         rows_per_pass=STREAM_ROWS, cols_per_pass=STREAM_COLS, cpu_reference=False,
                         native_full_reference=False, rpc_timeout=10.0, poll_seconds=2.0)
     args = parser.parse_args(argv)
+    if args.command == "oc-status":
+        args.overclock = None
+        return args
+    try:
+        args.overclock = build_overclock_config(args)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     args.automatic_preset = args.preset is None
     if args.automatic_preset:
         args.preset = "eco" if args.command == "pool" else "throughput"  # resolved against the visible device
@@ -73,7 +87,7 @@ def arguments(argv=None):
     if args.proof_checkpoints not in ("0", "1"):
         parser.error("expected 0 or 1 for the Merkle checkpoint setting")
     args.m, args.n, args.k, h, w = GEOMETRIES[args.preset]
-    args.cols_per_pass = preset_cols(GEOMETRIES[args.preset])
+    args.cols_per_pass = preset_cols(GEOMETRIES[args.preset], args.preset)
     args.tile = f"{h}x{w}"
     if args.command=="bench" and args.jobs<1:
         parser.error("--jobs must be positive")
@@ -113,16 +127,16 @@ def resolve_device_preset(args):
         raise UnsupportedPreset("use --preset testnet2 on the selected GPU in this build")
     args.preset = selected
     args.m, args.n, args.k, h, w = GEOMETRIES[selected]
-    args.cols_per_pass = preset_cols(GEOMETRIES[selected])
+    args.cols_per_pass = preset_cols(GEOMETRIES[selected], selected)
     args.tile = f"{h}x{w}"
 
 
 def benchmark(args):
     preset = getattr(args, "preset", "throughput")
     measure = GEOMETRIES[preset]
-    warm = (min(339968, measure[0]), *measure[1:])
+    warm = (min(16384, measure[0]), L2B_STREAM_COLS, *measure[2:]) if preset_is_l2b(args) else (min(339968, measure[0]), *measure[1:])
     if args.quick:
-        measure = warm = (STREAM_ROWS, preset_cols(measure), *measure[2:])
+        measure = warm = (STREAM_ROWS, preset_cols(measure, preset), *measure[2:])
     analytic = preset_operand_mode(args) != "stock"
     # A synthetic compact target only controls the returned hit count.
     base_header, base_chain = synthetic_headers(0x18010000)
@@ -158,13 +172,17 @@ def benchmark(args):
 
 def main(argv=None):
     args = arguments(argv)
+    if args.command == "oc-status":
+        print(json.dumps(query_oc_status(), indent=2), flush=True)
+        return 0
     if not args.scanner.is_file():
         raise FileNotFoundError("build/pearl-fp8-scan is missing. Run bash build.sh first.")
     if args.command in ("mine", "pool") and not args.gpu_prover.is_file():
         raise FileNotFoundError("build/pearl-fp8-open is missing. Run bash build.sh first.")
     resolve_device_preset(args)
+    oc = OverclockSession(args.overclock) if getattr(args, "overclock", None) and not args.overclock.is_empty() else nullcontext(None)
     status = nullcontext(None) if args.no_status else RateDisplay(benchmark=args.command=="bench")
-    with status as args.rate_display:
+    with oc, status as args.rate_display:
         if args.command=="bench":
             print(json.dumps(benchmark(args)), flush=True)
             return 0
@@ -181,6 +199,8 @@ def cli(argv=None):
     except KeyboardInterrupt:
         return 130
     except UnsupportedPreset as exc:
+        message = str(exc)
+    except OverclockError as exc:
         message = str(exc)
     except ImportError:
         message = "a Python dependency or the official V4 verifier is missing"

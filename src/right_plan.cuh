@@ -23,7 +23,7 @@ inline bool enabled() {
 inline int row_strip() {
     const char* raw=std::getenv("PEARL_ROW_STRIP");
     if(!raw)return 1024;
-    for(int rows=256;rows<=24576;rows+=256)
+    for(int rows=256;rows<=32768;rows+=256)
         if(std::to_string(rows)==raw)return rows;
     throw std::invalid_argument("invalid row strip height");
 }
@@ -83,6 +83,15 @@ public:
         else throw std::logic_error("unsupported wide ticket");
         cells_+=std::uint64_t(rows)*cols;
     }
+    void run_wide_l2b(int width,Byte* a_ring,const Byte* b_panel,int k,int rows,int panel_n,int grid_sms,
+                      const direct_main::L2bArgs& la,int first_col,int full_fold_cols,
+                      const pearl_ticket::Job& job,pearl_ticket::Hit* hits,pearl_ticket::Count* cnt,size_t capacity){
+        if(!packed_||fold_!=native_fold::Mode::paired||panel_n%192)throw std::logic_error("uncertified fused L2-B grid");
+        if(width==48)packed_main_.wide_l2b<48>(a_ring,b_panel,k,panel_n,grid_sms,la,first_col,full_fold_cols,job,hits,cnt,capacity);
+        else if(width==96)packed_main_.wide_l2b<96>(a_ring,b_panel,k,panel_n,grid_sms,la,first_col,full_fold_cols,job,hits,cnt,capacity);
+        else throw std::logic_error("unsupported wide ticket");
+        cells_+=std::uint64_t(rows)*panel_n;
+    }
     void run_reg(int mode,const Byte* a,const Byte* b,Word* out,int k,int rows,int cols,int first,
                  const pearl_ticket::Job& job,pearl_ticket::Hit* hits,pearl_ticket::Count* cnt,size_t capacity){
         if(!packed_||fold_!=native_fold::Mode::paired||cols%192)throw std::logic_error("unchecked register fold policy");
@@ -124,7 +133,7 @@ class CacheWindow {
         if(limit_changed_){cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize,old_limit_);limit_changed_=false;}
     }
 public:
-    CacheWindow(Byte* ptr,size_t size,const cudaDeviceProp& dev) {
+    CacheWindow(Byte* ptr,size_t size,const cudaDeviceProp& dev,bool force_miss_normal=false) {
         const char* raw=std::getenv("PEARL_STRIP_CACHE");
         if(!raw||std::string(raw)=="default")return;
         if(std::string(raw)!="persist")throw std::invalid_argument("unknown row cache policy");
@@ -143,7 +152,7 @@ public:
             cur_attr_.accessPolicyWindow.hitRatio=float(bytes_)/float(window);
             const char* mn=std::getenv("PEARL_STRIP_MISS_NORMAL");
             cur_attr_.accessPolicyWindow.hitProp=cudaAccessPropertyPersisting;
-            cur_attr_.accessPolicyWindow.missProp=(mn&&!std::strcmp(mn,"1"))?cudaAccessPropertyNormal:cudaAccessPropertyStreaming;
+            cur_attr_.accessPolicyWindow.missProp=(force_miss_normal||(mn&&!std::strcmp(mn,"1")))?cudaAccessPropertyNormal:cudaAccessPropertyStreaming;
             wide_tail::check_cuda(cudaStreamSetAttribute(nullptr,cudaStreamAttributeAccessPolicyWindow,&cur_attr_),"apply row strip L2 window");
             attr_changed_=true;
         }catch(...){restore();throw;}

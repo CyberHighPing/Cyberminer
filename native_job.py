@@ -42,19 +42,23 @@ def analytic_row_bytes(mode, side, seed=None):
     """One period of a verified low-power periodic operand row (matches src/job_generator.cuh)."""
     resolved = normalize_operand_mode(mode)
     if resolved == "eco-k6":
-        period, bulk_end = 6144, 177
+        period, n_pos, bulk_end = 6144, 6, 177
     elif resolved == "eco-k4":
-        period, bulk_end = 4096, 121
+        period, n_pos, bulk_end = 4096, 6, 121
+    elif resolved == "eco-k3":
+        period, n_pos, bulk_end = 3072, 5, 92
+    elif resolved == "eco-k2":
+        period, n_pos, bulk_end = 2048, 5, 64
     else:
         raise ValueError(f"operand mode {resolved} is not periodic")
     is_a = side in (b"A", "A", 0)
     if not is_a and side not in (b"B", "B", 1):
         raise ValueError(f"unknown operand side: {side!r}")
     row = np.full(period, 4, dtype=np.int8)
-    row[:6 * 32] = 14
+    row[:n_pos * 32] = 14
     row[bulk_end * 32:] = 14
     if not is_a:
-        row[6 * 32 + 1::2] = -row[6 * 32 + 1::2]
+        row[n_pos * 32 + 1::2] = -row[n_pos * 32 + 1::2]
         row[32] = 122
     else:
         row[0] = 122
@@ -292,12 +296,12 @@ def arguments():
             a.add_argument("--native-dir",type=Path,help="local pinned official pearl_mining module directory")
             a.add_argument("--full-reference",action="store_true",help="materialize complete CPU reference FP8 planes")
             a.add_argument("--gpu-prover",type=Path,help="external dense V4 Merkle proof constructor executable")
-            a.add_argument("--operand-mode",choices=("stock","eco-k6","eco-k4"),help="dense operand generator mode")
+            a.add_argument("--operand-mode",choices=("stock","eco-k6","eco-k4","eco-k3","eco-k2"),help="dense operand generator mode")
     a=sub.add_parser("check-proof",help="verify an existing dense proof against a specific returned sparse ticket; reads files only")
     a.add_argument("control",type=Path);a.add_argument("roots",type=Path);a.add_argument("hits",type=Path)
     a.add_argument("tile",type=int,help="global decimal tile index");a.add_argument("proof",type=Path,help="raw V4 proof from the remote GPU")
     a.add_argument("--native-dir",type=Path,help="directory containing the pinned official pearl_mining verifier")
-    a.add_argument("--operand-mode",choices=("stock","eco-k6","eco-k4"),help="dense operand generator mode")
+    a.add_argument("--operand-mode",choices=("stock","eco-k6","eco-k4","eco-k3","eco-k2"),help="dense operand generator mode")
     return p.parse_args()
 
 

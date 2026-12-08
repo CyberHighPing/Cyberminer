@@ -8,7 +8,8 @@ import struct
 import subprocess
 
 from cuda_worker import (FUSED_STREAM_VARIANT, STREAM_COLS, STREAM_ROWS, STREAM_VARIANTS,
-                         abort_on_error, preset_cols, preset_strip, scanner_environment, streamed_variant)
+                         abort_on_error, preset_cols, preset_is_l2b, preset_strip,
+                         scanner_environment, streamed_variant)
 from lottery import (CONTROL_REVISION as PIN, difficulty_bound, jackpot_key,
                      meets_bound, small_digest, ticket_digest)
 import sparse_tickets as sparse
@@ -206,7 +207,7 @@ def check_native_report(report, plan, args, hits):
     variant = getattr(args, "variant", None) or "auto"
     if streaming:
         variant = streamed_variant(args,plan.dims)
-        cols = preset_cols(plan.dims) if fast else STREAM_COLS
+        cols = preset_cols(plan.dims, getattr(args, "preset", None)) if fast else STREAM_COLS
         windows = (m//STREAM_ROWS)*(n//cols)
         direct = variant==FUSED_STREAM_VARIANT
         expected.update(rows_per_pass=STREAM_ROWS,cols_per_pass=cols,k_per_pass=k,row_pitch_bytes=k,
@@ -233,7 +234,25 @@ def check_native_report(report, plan, args, hits):
             if report[duration]<=0 or not math.isclose(report[rate],m*n*k/report[duration]/unit,rel_tol=2e-8):
                 raise ValueError(f"streamed scanner reported inconsistent {rate} for the complete dense work")
         if direct:
-            if fast:
+            if fast and preset_is_l2b(args):
+                panel_n = report.get("l2b_panel_n")
+                panels = report.get("l2b_panels")
+                gm_step = report.get("l2b_gm_step")
+                ring_slots = report.get("l2b_ring_slots")
+                launches = report.get("physical_matrix_kernel_launches")
+                if (report.get("resident_operand") != "B-L2-fused"
+                        or report.get("computed_output_cells") != m * n
+                        or type(panel_n) is not int or panel_n < 192 or panel_n % 192 or n % panel_n
+                        or type(panels) is not int or panels != n // panel_n
+                        or type(gm_step) is not int or not 1 <= gm_step <= 8
+                        or type(ring_slots) is not int or not 2 <= ring_slots <= 4
+                        or type(launches) is not int or launches < panels
+                        or report.get("requested_native_fold") != "paired"
+                        or report.get("actual_native_fold") != "paired"):
+                    raise ValueError("the L2-B scanner did not cover the requested macro-panels")
+                fold_bytes = 0
+                body_bytes = panel_n * k + ring_slots * gm_step * 256 * k
+            elif fast:
                 strip = min(preset_strip(args, plan.dims), m)
                 strips = (m + strip - 1) // strip
                 edge = n % 192
@@ -318,7 +337,7 @@ def scan_plan(plan, args, stage, worker=None, *, cancel_file=None, on_hit=None):
              "--tile", f"{h}x{w}", "--variant", variant, "--roots-out", str(roots_file),
              "--out", str(hits_file), "--hit-capacity", str(getattr(args,"hit_capacity",256))]
     if streaming:
-        cols = preset_cols(plan.dims) if getattr(args, "fast_profile", False) else STREAM_COLS
+        cols = preset_cols(plan.dims, getattr(args, "preset", None)) if getattr(args, "fast_profile", False) else STREAM_COLS
         flags.extend(("--stream-b","--rows-per-pass",str(STREAM_ROWS),"--cols-per-pass",str(cols),"--defer-filter"))
     else:
         for option in ("rows_per_pass", "cols_per_pass", "row_pad"):

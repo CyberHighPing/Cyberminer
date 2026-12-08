@@ -1,5 +1,5 @@
 {
-  "release_version": "v0.3.2",
+  "release_version": "v0.4.0",
   "network": "Pearl testnet2",
   "certificate_version": 4,
   "pinned_pearl_commit": "11956cb9c42a1b22ba6301a724b6dace9a1384fd",
@@ -39,6 +39,44 @@
       "tile_w": 96,
       "operand_mode": "eco-k4",
       "kernel": "s2"
+    },
+    "eco-k3": {
+      "m": 1064960,
+      "n": 589824,
+      "k": 3072,
+      "tile_h": 16,
+      "tile_w": 96,
+      "operand_mode": "eco-k3",
+      "kernel": "s3"
+    },
+    "eco-k2": {
+      "m": 1474560,
+      "n": 589824,
+      "k": 2048,
+      "tile_h": 16,
+      "tile_w": 96,
+      "operand_mode": "eco-k2",
+      "kernel": "s2"
+    },
+    "eco-810": {
+      "m": 1064960,
+      "n": 589824,
+      "k": 3072,
+      "tile_h": 16,
+      "tile_w": 96,
+      "operand_mode": "eco-k3",
+      "kernel": "s3"
+    },
+    "eco-l2b": {
+      "m": 1048576,
+      "n": 552960,
+      "k": 3072,
+      "tile_h": 16,
+      "tile_w": 96,
+      "operand_mode": "eco-k3",
+      "kernel": "l2b-s3-zb",
+      "panel_n": 6912,
+      "ring_slots": 3
     },
     "stock-k6": {
       "m": 1024000,
@@ -205,6 +243,34 @@
         "tile": 730,
         "proof_bytes": 1000889,
         "cpu_open_ms": 40.15,
+        "accepted": true,
+        "negative_control_rejected": true
+      },
+      {
+        "label": "eco_k3_hi14",
+        "tile": 29580,
+        "proof_bytes": 440633,
+        "accepted": true,
+        "negative_control_rejected": true
+      },
+      {
+        "label": "eco_k2_hi14",
+        "tile": 27665,
+        "proof_bytes": 294777,
+        "accepted": true,
+        "negative_control_rejected": true
+      },
+      {
+        "label": "l2b_k3_40p",
+        "tile": 23475437,
+        "proof_bytes": 440761,
+        "accepted": true,
+        "negative_control_rejected": true
+      },
+      {
+        "label": "l2b_k6_40p",
+        "tile": 11389004,
+        "proof_bytes": 877753,
         "accepted": true,
         "negative_control_rejected": true
       }

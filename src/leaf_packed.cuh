@@ -231,7 +231,7 @@ inline int fast_prep_b_mode() {
     return mode;
 }
 
-template<bool GentleMma>
+template<bool GentleMma, bool WbL2 = false>
 __global__ void mix_analytic_b_fast_impl(Byte* __restrict__ output, int rows, int k,
                                     const Byte* __restrict__ e, const Byte* __restrict__ f,
                                     const Row* __restrict__ params, int local) {
@@ -306,7 +306,11 @@ __global__ void mix_analytic_b_fast_impl(Byte* __restrict__ output, int rows, in
             const Word w2 = __byte_perm(outgoing[part][0], outgoing[part][1], 0x7632);
             const Word w3 = __byte_perm(outgoing[part][2], outgoing[part][3], 0x7632);
             Byte* p = dst0 + part * 2048;
-            asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(p), "r"(w0), "r"(w1), "r"(w2), "r"(w3) : "memory");
+            if constexpr (WbL2) {
+                asm volatile("st.global.wb.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(p), "r"(w0), "r"(w1), "r"(w2), "r"(w3) : "memory");
+            } else {
+                asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(p), "r"(w0), "r"(w1), "r"(w2), "r"(w3) : "memory");
+            }
         }
         dst0 += 4096;
     }
@@ -315,7 +319,7 @@ __global__ void mix_analytic_b_fast_impl(Byte* __restrict__ output, int rows, in
 inline cudaError_t prepare(Byte* output,int rows,int k, std::uint32_t first,int split,
         pearl_noise::Key ek,pearl_noise::Key fk,const Digest& seed,int batch,void* scratch,size_t capacity,
         const Row* meta,Word* invalid,bool build_f,cudaStream_t stream,
-        Byte* ext_e=nullptr,int ext_e_rows=0){
+        Byte* ext_e=nullptr,int ext_e_rows=0,bool wb_l2=false){
     const size_t need=pearl_noise::scratch_bytes(k,batch);
     if(!need||rows<1||rows>=(1<<24)||split<0||split>rows||Size(first)+rows-1>UINT32_MAX||
        !output||(reinterpret_cast<uintptr_t>(output)&3u)||!scratch||(reinterpret_cast<uintptr_t>(scratch)&15u)||
@@ -328,26 +332,29 @@ inline cudaError_t prepare(Byte* output,int rows,int k, std::uint32_t first,int 
         if(s!=cudaSuccess)return s;
     }
     const int fpb=fast_prep_b_mode();
-    if(fpb!=0 && wide && split==rows && (rows%192)==0 && (k%256)==0 && k<=8192){
+    if((wb_l2 || fpb!=0) && wide && split==rows && (rows%192)==0 && (k%256)==0 && k<=8192){
         Word sum=0,peak=0;
         if(analytic_fast::ensure_row_const(Side::B,unsigned(k),seed,sum,peak)){
             Byte* eb=(ext_e && ext_e_rows>=192)?ext_e:e;
             const int cap_rows=(ext_e && ext_e_rows>=192)?ext_e_rows:batch;
-            const int step=(fpb==2)?std::min((cap_rows/192)*192, 192*64):((cap_rows/192)*192);
+            const int step=(fpb==2 && !wb_l2)?std::min((cap_rows/192)*192, 192*64):((cap_rows/192)*192);
             if(step>=192){
                 for(int local=0;local<rows;local+=step){
                     const int count=std::min(step,rows-local);
                     auto s=pearl_noise::generate_table(ek,1,0,first+local,count,eb,stream);
                     if(s!=cudaSuccess)return s;
                     const dim3 grid(k/256,count/64);
-                    if(fpb==2) mix_analytic_b_fast_impl<true><<<grid,128,0,stream>>>(output,count,k,eb,f,meta+local,local);
-                    else       mix_analytic_b_fast_impl<false><<<grid,128,0,stream>>>(output,count,k,eb,f,meta+local,local);
+                    const Row* mp=wb_l2?meta:(meta+local);
+                    if(wb_l2)       mix_analytic_b_fast_impl<false, true><<<grid,128,0,stream>>>(output,count,k,eb,f,mp,local);
+                    else if(fpb==2) mix_analytic_b_fast_impl<true, false><<<grid,128,0,stream>>>(output,count,k,eb,f,mp,local);
+                    else            mix_analytic_b_fast_impl<false, false><<<grid,128,0,stream>>>(output,count,k,eb,f,mp,local);
                     s=cudaGetLastError();if(s!=cudaSuccess)return s;
                 }
                 return cudaSuccess;
             }
         }
     }
+    if(wb_l2)return cudaErrorInvalidValue;
 #ifdef PEARL_SCAN_INPUTS
     const bool use_prefix=wide&&prefix_enabled(k);
     const auto prefix=use_prefix?pearl_jobgen::raw_prefix(seed,Side::B):pearl_jobgen::RawPrefix{};

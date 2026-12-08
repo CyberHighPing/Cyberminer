@@ -42,6 +42,9 @@ inline Size panel_capacity(const Plan& p) {
 }
 inline Size cv_offset(const Plan& p){return (panel_capacity(p)+31u)&~Size(31);}
 inline Size storage(const Plan& p){
+#ifdef __CUDACC__
+    if(analytic_fast::can_fast_commit_plan(p)) return analytic_fast::fast_commit_scratch_bytes(p);
+#endif
     const Size head=cv_offset(p);if(p.scratch_bytes>std::numeric_limits<Size>::max()-head)throw std::overflow_error("panel Merkle workspace overflow");
     return head+p.scratch_bytes;
 }
@@ -90,13 +93,24 @@ inline cudaError_t value_leaves(Byte* panel,Size capacity,const Plan& p,const Di
 }
 inline cudaError_t commit(Byte* arena,Size capacity,const Plan& p,const Digest& seed,const Digest& key,Roots& host,cudaStream_t stream,prep_inputs::Row* row_params=nullptr,Word* invalid=nullptr,bool inline_leaves=false,pearl_jobgen::Side side=pearl_jobgen::Side::B,proof_checkpoints::Planes* cuts=nullptr,Byte* raw_output=nullptr){
     if(!pearl_jobgen::valid_plan(p) || !arena || capacity<storage(p))return cudaErrorInvalidValue;
-    auto* level=reinterpret_cast<Digest*>(arena+cv_offset(p));auto* next=level+p.value_chunks;
-    auto* roots=pearl_jobgen::device_roots(level,p);
+    const bool compact=analytic_fast::can_fast_commit_plan(p);
+    Digest* level=nullptr; Digest* next=nullptr; Roots* roots=nullptr;
+    if(compact){
+        const Size l6=p.value_chunks/64;
+        level=reinterpret_cast<Digest*>((reinterpret_cast<uintptr_t>(arena)+31u)&~uintptr_t(31));
+        next=level+l6;
+        roots=reinterpret_cast<Roots*>(next+(l6+1)/2+4);
+    }else{
+        level=reinterpret_cast<Digest*>(arena+cv_offset(p));next=level+p.value_chunks;
+        roots=pearl_jobgen::device_roots(level,p);
+    }
     cudaError_t err;
     auto count=p.value_chunks;
     if(analytic_fast::try_launch_value_leaves_l6(p,side,seed,key,level,row_params,invalid,stream,err)){
         if(err!=cudaSuccess)return err;
         count=p.value_chunks/64;
+    }else if(compact){
+        return cudaErrorInvalidValue;
     }else if(!inline_leaves)err=value_leaves(arena,panel_capacity(p),p,seed,key,level,stream,row_params,invalid,side);
 #ifdef PEARL_SCAN_INPUTS
     else if(raw_output && side==pearl_jobgen::Side::A && p.k==16384){

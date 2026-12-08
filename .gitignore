@@ -26,6 +26,7 @@
 !/lottery.py
 !/native_job.py
 !/native_scan.py
+!/oc_ctrl.py
 !/requirements.txt
 !/sparse_tickets.py
 !/stratum_miner.py
@@ -78,6 +79,7 @@
 !/src/ticket_filter.cuh
 !/src/ticket_wire.hpp
 !/src/verified_lt.hpp
+!/src/wide_l2b_sm120.cuh
 !/src/wide_tail.cuh
 !/src/wide_tickets.cuh
 !/src/wide_tickets_sm120.cuh
@@ -89,6 +91,7 @@
 !/tests/test_fast_scan.py
 !/tests/test_gateway_reconnect.py
 !/tests/test_hashrate.py
+!/tests/test_oc_ctrl.py
 !/tests/test_offline.py
 !/tests/test_proof_profile.py
 !/tests/test_stratum.py

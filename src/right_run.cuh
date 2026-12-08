@@ -31,7 +31,331 @@ template<class T> struct PinnedHost {
     PinnedHost& operator=(const PinnedHost&)=delete;
 };
 
+inline int l2b_fused_panel_n(int k, int n) {
+    const char* raw = std::getenv("PEARL_L2B_FUSED");
+    if (!raw || !*raw || !std::strcmp(raw, "0") || !std::strcmp(raw, "off")) return 0;
+    if (!std::strcmp(raw, "1") || !std::strcmp(raw, "auto") || !std::strcmp(raw, "on")) {
+        int def = (k >= 6144) ? 3456 : ((k >= 2048) ? 6912 : 13824);
+        return std::min(def, n);
+    }
+    int v = std::atoi(raw);
+    if (v < 192 || (v % 192) != 0) throw std::invalid_argument("PEARL_L2B_FUSED must be off/auto or a positive multiple of 192");
+    return std::min(v, n);
+}
+
+inline int run_l2b_fused(const Options& o, WorkerBufferCache* pool, int panel_n) {
+    constexpr int batch = 4096;
+    const bool wide = o.h == 16 && (o.w == 48 || o.w == 96);
+    const int operand_mode = pearl_jobgen::ablation_mode_host();
+    if (!wide || operand_mode == 0 || o.native_job.empty() || !o.resident || !o.deferred ||
+        o.variant != pearl_fused_stream::name || o.n % panel_n != 0 || panel_n % 192 != 0 ||
+        o.k > 8192 || (o.k % 256) != 0 || !pearl_geometry::supported_scan_depth(o.k) ||
+        o.row_pad || o.k_major || o.fused || !o.dump.empty() || !o.lanes.empty() ||
+        direct_main::paired_k32_setting() != 2 || direct_main::selected_grid() != 1)
+        throw std::invalid_argument("PEARL_L2B_FUSED requires aligned analytic wide-ticket FP8 job");
+    const auto start = Clock::now();
+    CUDA(cudaSetDevice(o.device));
+    CUDA(pearl_jobgen::sync_ablation_mode());
+    cudaDeviceProp dev; CUDA(cudaGetDeviceProperties(&dev, o.device));
+    const int grid_sms = dev.multiProcessorCount;
+    const int gn = panel_n / 192;
+    int gm_step = grid_sms / std::gcd(gn, grid_sms);
+    if (const char* gms = std::getenv("PEARL_L2B_GM"); gms && *gms) {
+        gm_step = std::atoi(gms);
+        if (gm_step < 1 || gm_step > 8 || (gm_step * gn) % grid_sms != 0)
+            throw std::invalid_argument("invalid PEARL_L2B_GM");
+    }
+    const int micro_rows = gm_step * 256;
+    if ((o.m % micro_rows) != 0)
+        throw std::invalid_argument("M must be a multiple of gm_step * 256 for PEARL_L2B_FUSED");
+    const size_t b_panel_bytes = size_t(panel_n) * size_t(o.k);
+    const size_t a_slot_bytes = size_t(micro_rows) * size_t(o.k);
+    int ring_slots = (b_panel_bytes + 3 * a_slot_bytes <= (28ull << 20)) ? 3 : 2;
+    if (const char* rs = std::getenv("PEARL_L2B_RING"); rs && *rs) {
+        ring_slots = std::atoi(rs);
+        if (ring_slots < 2 || ring_slots > 4) throw std::invalid_argument("PEARL_L2B_RING must be 2..4");
+    }
+    const size_t a_ring_bytes = size_t(ring_slots) * a_slot_bytes;
+    native_inputs::Plan job(o.native_job, o.m, o.n, o.k, o.h, o.w);
+    const size_t arena_bytes = std::max({job.panel_b_storage(), job.panel_a_storage(),
+                                         ((b_panel_bytes + 255) & ~size_t(255)) + a_ring_bytes});
+    const size_t f_a_bytes = (size_t(o.k) * 32 + 255) & ~size_t(255);
+    const size_t b_noise_bytes = (pearl_noise::scratch_bytes(o.k, batch) + 255) & ~size_t(255);
+    const size_t sync_bytes = 2048;
+    const size_t meta_bytes = 2 * sizeof(prep_inputs::Row);
+    const size_t scratch_bytes = f_a_bytes + b_noise_bytes + sync_bytes + ((meta_bytes + 63) & ~size_t(63)) + 256;
+    const size_t capacity = o.hit_capacity;
+    const size_t extra = capacity * sizeof(pearl_ticket::Hit) + sizeof(pearl_ticket::Count) + sizeof(Word);
+    const size_t base_bytes = arena_bytes + scratch_bytes + extra;
+    if (base_bytes > pearl_pool::ceiling) throw std::runtime_error("fused L2-B exceeds VRAM ceiling");
+
+    size_t free_before, total; CUDA(cudaMemGetInfo(&free_before, &total));
+    const size_t available = pool ? pool->admission_available(o.device, free_before, total) : free_before;
+    if (!pearl_pool::admit(base_bytes, 0, false, available).fits)
+        throw std::runtime_error("too little free VRAM for fused L2-B");
+
+    pearl_pool::Meter meter;
+    const unsigned l2b_tag = (1u << 23) | (unsigned(panel_n / 192) << 8) | (unsigned(gm_step) << 2) | unsigned(ring_slots);
+    pearl_pool::Shape layout{o.device, {o.m, o.n, o.k, o.h, o.w, o.rows, o.cols, o.k, o.row_pad, o.hit_capacity},
+                             {arena_bytes, 0, scratch_bytes, 0, 0, capacity, 1, 1, 0}, l2b_tag, o.variant};
+    if (pool) { meter = pool->previous_idle_release(); pool->match(&layout, meter); }
+    const size_t retained = pool ? pool->retained() : 0;
+    std::unique_ptr<RetainedScanPointers> owner;
+    if (pool && pool->reuse) { meter.warm = pool->has(); owner = meter.warm ? pool->take() : std::make_unique<RetainedScanPointers>(); }
+    auto take = [&](size_t i) { return owner ? owner->take(i) : nullptr; };
+    auto* measure = pool ? &meter : nullptr;
+    Buffer<Byte> arena(arena_bytes, take(0), measure), scratch(scratch_bytes, take(2), measure);
+    Buffer<pearl_ticket::Hit> hits(capacity, take(6), measure);
+    Buffer<pearl_ticket::Count> count(1, take(7), measure);
+    Buffer<Word> invalid(1, take(8), measure);
+    size_t free_after; CUDA(cudaMemGetInfo(&free_after, &total));
+
+    Byte* b_panel = arena.ptr;
+    Byte* a_ring = arena.ptr + ((b_panel_bytes + 255) & ~size_t(255));
+    Byte* f_a_ptr = scratch.ptr;
+    Byte* b_scratch = f_a_ptr + f_a_bytes;
+    Word* sync_buf = reinterpret_cast<Word*>(b_scratch + b_noise_bytes);
+    auto* meta_pair = reinterpret_cast<prep_inputs::Row*>(reinterpret_cast<Byte*>(sync_buf) + sync_bytes);
+    auto* cert_tmp = reinterpret_cast<Word*>(reinterpret_cast<Byte*>(meta_pair) + ((meta_bytes + 63) & ~size_t(63)));
+
+    CUDA(cudaMemset(invalid.ptr, 0, sizeof(Word)));
+    const auto commit_begin = Clock::now();
+    proof_checkpoints::Planes cut_data;
+    auto* cuts = proof_checkpoints::enabled() ? &cut_data : nullptr;
+    const auto hb = job.commit_panel_b(arena.ptr, arena_bytes, nullptr, invalid.ptr, true, cuts);
+    const auto b_commit_end = Clock::now();
+    const auto ha = job.commit_stream_role(pearl_jobgen::Side::A, arena.ptr, arena_bytes, nullptr, invalid.ptr, true, cuts, nullptr);
+    const auto a_commit_end = Clock::now();
+    const auto state = job.bind(ha, hb);
+
+    Word sum_a = 0, peak_a = 0, sum_b = 0, peak_b = 0;
+    if (!analytic_fast::ensure_row_const(pearl_jobgen::Side::A, unsigned(o.k), job.generator_seed(), sum_a, peak_a) ||
+        !analytic_fast::ensure_row_const(pearl_jobgen::Side::B, unsigned(o.k), job.generator_seed(), sum_b, peak_b))
+        throw std::runtime_error("PEARL_L2B_FUSED requires uniform analytic row operand mode");
+    analytic_fast::fill_uniform_meta_kernel<<<1, 32>>>(meta_pair + 0, 1, sum_a, peak_a, o.k, invalid.ptr);
+    analytic_fast::fill_uniform_meta_kernel<<<1, 32>>>(meta_pair + 1, 1, sum_b, peak_b, o.k, invalid.ptr);
+    CUDA(cudaGetLastError());
+    prep_inputs::Row r_uni_a{};
+    CUDA(cudaMemcpy(&r_uni_a, meta_pair + 0, sizeof(r_uni_a), cudaMemcpyDeviceToHost));
+    if (!analytic_fast::ensure_arow_f32(unsigned(o.k), job.generator_seed(), r_uni_a.alpha))
+        throw std::runtime_error("failed to upload pre-scaled alpha*row_a table");
+
+    Plan matrix(true, false);
+    const auto desired_fold = native_fold::requested();
+    matrix.certify_native(meta_pair, 2, o.k, cert_tmp, desired_fold, false);
+    if (matrix.fold() != native_fold::Mode::paired)
+        throw std::invalid_argument("PEARL_L2B_FUSED row metadata did not certify paired fold");
+    const double commits = std::chrono::duration<double>(Clock::now() - commit_begin).count();
+
+    const auto ea = native_inputs::subkey(state.sa, "pearl/v4/FP8/noise-line");
+    const auto fb = native_inputs::subkey(state.sb, "pearl/v4/FP8/noise-line");
+    const auto ek = pearl_noise::key_from_bytes(native_inputs::bytes(ea));
+    const auto fk = pearl_noise::key_from_bytes(native_inputs::bytes(fb));
+    CUDA(pearl_noise::generate_table(fk, 0, 1, 0, o.k, f_a_ptr, nullptr));
+
+    paired_output::File output(o.out), roots(o.roots_out);
+    std::istringstream header(job.ticket_header(state));
+    pearl_ticket::SparseWire wire(header, o.m, o.n, o.k, o.h, o.w);
+    const size_t tile_cols = size_t(o.n / o.w);
+    const size_t panel_tcols = size_t(panel_n / o.w);
+    const size_t all_tiles = size_t(o.m / o.h) * tile_cols;
+    pearl_ticket::Coverage coverage(o.m / o.h, tile_cols, /*column_outer=*/true);
+    wire.begin(output.file);
+    const auto receipt = state.receipt();
+    roots.file.write(reinterpret_cast<const char*>(receipt.data()), receipt.size());
+    const size_t legacy_cols = (o.cols > 0 && o.cols <= o.n && (o.cols % o.w) == 0) ? size_t(o.cols / o.w) : tile_cols;
+    native_width::CanonicalOrder<pearl_ticket::Hit> order(
+        output.borrowed_staging_dir_fd(), o.m / o.h, tile_cols, panel_tcols, legacy_cols,
+        all_tiles * 16 <= pearl_geometry::legacy_words);
+
+    const bool live_mode = o.stream_hits || !o.cancel_file.empty();
+    bool aborted = false, published_roots = false, published_cut = false;
+    size_t streamed_hits = 0, filter_batches = 0, register_calls = 0;
+    pearl_ticket::Index checked_tiles = 0;
+    std::uint64_t checked_cells = 0;
+    auto is_cancelled = [&]() -> bool {
+        return !o.cancel_file.empty() && ::access(o.cancel_file.c_str(), F_OK) == 0;
+    };
+    auto ensure_live_roots = [&]() {
+        if (roots.same_destination(output)) throw std::invalid_argument("root receipt and ticket output must be distinct");
+        if (cuts && !published_cut) {
+            paired_output::File checkpoint(o.roots_out + ".cut");
+            job.write_cut(checkpoint.file, state, cut_data);
+            checkpoint.seal(); checkpoint.preflight(); checkpoint.publish(); checkpoint.confirm();
+            published_cut = true;
+        }
+        if (!published_roots) {
+            roots.seal(); roots.preflight(); roots.publish(); roots.confirm();
+            published_roots = true;
+        }
+    };
+    auto emit_live_hits = [&](const pearl_ticket::Hit* items, size_t n) {
+        if (!n) return;
+        if (o.stream_hits) {
+            ensure_live_roots();
+            for (size_t j = 0; j < n; ++j) {
+                std::cout << "{\"event\":\"hit\",\"tile\":" << items[j].tile
+                          << ",\"fold\":\"" << hex_encode(items[j].fold, sizeof(items[j].fold))
+                          << "\",\"digest\":\"" << hex_encode(items[j].digest, sizeof(items[j].digest))
+                          << "\"}\n";
+            }
+            std::cout.flush();
+        }
+        streamed_hits += n;
+    };
+
+    PinnedHost<pearl_ticket::Count> h_count(1);
+    PinnedHost<pearl_ticket::Hit> h_hits(capacity);
+    Event ev_b0, ev_b1, ev_g1;
+    double b_prep_seconds = 0.0, gemm_ms = 0.0, filter_seconds = 0.0;
+    int chunk_rows = o.m;
+    if (live_mode) {
+        // Target ~20 TMAC (~200 ms at 100 TH/s) per cancel/stream check.
+        const double per_micro = double(micro_rows) * double(panel_n) * double(o.k);
+        const int micros = std::max(1, int(2.0e13 / per_micro));
+        chunk_rows = std::min(o.m, micros * micro_rows);
+    }
+    if (const char* cr = std::getenv("PEARL_L2B_CHUNK"); cr && *cr) {
+        int v = std::atoi(cr);
+        if (v >= micro_rows && (v % micro_rows) == 0) chunk_rows = std::min(o.m, v);
+    }
+    size_t cache_bytes = 0;
+    int panels_done = 0;
+    {
+        CacheWindow cache(b_panel, b_panel_bytes, dev, /*force_miss_normal=*/true);
+        cache_bytes = cache.bytes();
+        for (int col0 = 0; col0 < o.n && !aborted; col0 += panel_n) {
+            if (is_cancelled()) { aborted = true; break; }
+            CUDA(cudaEventRecord(ev_b0.value));
+            CUDA(leaf_packed::prepare(b_panel, panel_n, o.k, std::uint32_t(col0), panel_n,
+                                      fk, fk, job.generator_seed(), batch, b_scratch, b_noise_bytes,
+                                      meta_pair + 1, invalid.ptr, /*build_f=*/(col0 == 0), nullptr,
+                                      nullptr, 0, /*wb_l2=*/true));
+            CUDA(cudaEventRecord(ev_b1.value));
+            const size_t run_id = size_t(col0 / panel_n);
+            for (int r0 = 0; r0 < o.m && !aborted; r0 += chunk_rows) {
+                if (r0 > 0 && is_cancelled()) { aborted = true; break; }
+                const int rows = std::min(chunk_rows, o.m - r0);
+                CUDA(cudaMemsetAsync(count.ptr, 0, sizeof(pearl_ticket::Count), nullptr));
+                CUDA(cudaMemsetAsync(sync_buf, 0, sync_bytes, nullptr));
+                if (r0 > 0) CUDA(cudaEventRecord(ev_b1.value));
+                direct_main::L2bArgs la{};
+                la.a_ring = a_ring; la.f_table = f_a_ptr; la.sync_buf = sync_buf;
+                la.ek = ek; la.r_uni = r_uni_a;
+                la.num_strips = rows / micro_rows;
+                la.ring_slots = ring_slots;
+                la.gm_step = gm_step; la.gn = gn;
+                la.first_row = r0;
+                matrix.run_wide_l2b(o.w, a_ring, b_panel, o.k, rows, panel_n, grid_sms, la,
+                                    col0, int(tile_cols), wire.job, hits.ptr, count.ptr, capacity);
+                ++register_calls;
+                CUDA(cudaEventRecord(ev_g1.value));
+                CUDA(cudaEventSynchronize(ev_g1.value));
+                if (r0 == 0) {
+                    float bms = 0; CUDA(cudaEventElapsedTime(&bms, ev_b0.value, ev_b1.value));
+                    b_prep_seconds += double(bms) / 1000.0;
+                }
+                float gms = 0; CUDA(cudaEventElapsedTime(&gms, ev_b1.value, ev_g1.value));
+                gemm_ms += double(gms);
+
+                const auto fb0 = Clock::now();
+                CUDA(cudaMemcpy(h_count.ptr, count.ptr, sizeof(pearl_ticket::Count), cudaMemcpyDeviceToHost));
+                const pearl_ticket::Count cnt = *h_count.ptr;
+                const pearl_ticket::Slab slab{size_t(r0 / o.h), size_t(col0 / o.w), tile_cols, size_t(rows / o.h), panel_tcols};
+                if (cnt > slab.tile_rows * slab.tile_cols) throw std::runtime_error("invalid ticket count in L2-B");
+                if (cnt > capacity) throw std::runtime_error("L2-B hit buffer overflow; increase --hit-capacity");
+                if (cnt > 0) {
+                    CUDA(cudaMemcpy(h_hits.ptr, hits.ptr, size_t(cnt) * sizeof(pearl_ticket::Hit), cudaMemcpyDeviceToHost));
+                    std::sort(h_hits.ptr, h_hits.ptr + cnt,
+                              [](const pearl_ticket::Hit& x, const pearl_ticket::Hit& y) { return x.tile < y.tile; });
+                    for (size_t j = 0; j < cnt; ++j) {
+                        const auto tr = h_hits.ptr[j].tile / tile_cols;
+                        const auto tc = h_hits.ptr[j].tile % tile_cols;
+                        if (tr < slab.tile_row0 || tr - slab.tile_row0 >= slab.tile_rows ||
+                            tc < slab.tile_col0 || tc - slab.tile_col0 >= slab.tile_cols ||
+                            (j && h_hits.ptr[j - 1].tile >= h_hits.ptr[j].tile))
+                            throw std::runtime_error("unexpected L2-B ticket location");
+                    }
+                    order.append(run_id, h_hits.ptr, size_t(cnt));
+                    if (live_mode) emit_live_hits(h_hits.ptr, size_t(cnt));
+                }
+                filter_seconds += std::chrono::duration<double>(Clock::now() - fb0).count();
+                if (!coverage.append(slab)) throw std::runtime_error("overlapping or incomplete L2-B coverage");
+                checked_tiles += slab.tile_rows * slab.tile_cols;
+                checked_cells += std::uint64_t(rows) * panel_n;
+                ++filter_batches;
+            }
+            ++panels_done;
+        }
+        Word bad = 0; CUDA(cudaMemcpy(&bad, invalid.ptr, sizeof(bad), cudaMemcpyDeviceToHost));
+        if (bad) throw std::runtime_error("regenerated source failed the row policy");
+    }
+    if (!aborted) {
+        if (!coverage.complete() || matrix.cells() != std::uint64_t(o.m) * o.n)
+            throw std::runtime_error("incomplete dense L2-B work");
+        order.emit([&](const auto* items, size_t n) { wire.append(output.file, items, n); });
+        wire.finish(output.file, coverage);
+        if (cuts && wire.hits() && !published_cut) {
+            paired_output::File checkpoint(o.roots_out + ".cut");
+            job.write_cut(checkpoint.file, state, cut_data);
+            checkpoint.seal(); checkpoint.preflight(); checkpoint.publish(); checkpoint.confirm();
+            published_cut = true;
+        }
+        if (!published_roots) paired_output::finish(roots, output);
+        else { output.seal(); output.preflight(); output.publish(); output.confirm(); }
+    }
+    const bool keep_pool = (!wire.hits() && !streamed_hits) || cuts != nullptr;
+    if (owner && keep_pool) {
+        owner->ptrs = {arena.detach(), nullptr, scratch.detach(), nullptr, nullptr, nullptr, hits.detach(), count.detach(), invalid.detach(), nullptr};
+        pool->keep(std::move(layout), false, base_bytes, std::move(owner));
+    } else { invalid.reset(); count.reset(); hits.reset(); scratch.reset(); arena.reset(); }
+    const double wall = std::chrono::duration<double>(Clock::now() - start).count();
+    const auto reported_cells = aborted ? checked_cells : matrix.cells();
+    const auto reported_tiles = aborted ? checked_tiles : coverage.scanned();
+    const auto macs = reported_cells * o.k;
+    const auto windows = (o.rows > 0 && o.cols > 0) ? (reported_cells / (std::uint64_t(o.rows) * o.cols)) : 0ull;
+    const auto reported_hits = aborted ? pearl_ticket::Index(streamed_hits) : wire.hits();
+    const double kernel_rate = gemm_ms > 0.0 ? double(matrix.cells() * o.k) / gemm_ms / 1e9 : 0.0;
+    const double wall_rate = wall > 0.0 ? double(macs) / wall / 1e12 : 0.0;
+    const char* wk_name = direct_main::wide_kernel_name(direct_main::wide_kernel_setting(), o.k);
+    std::cout << std::setprecision(10) << "{\"device\":\"" << dev.name << "\",\"mode\":\"native_job\",\"variant\":\"" << o.variant
+              << "\",\"m\":" << o.m << ",\"n\":" << o.n << ",\"k\":" << o.k << ",\"tile_h\":" << o.h << ",\"tile_w\":" << o.w
+              << ",\"rows_per_pass\":" << o.rows << ",\"cols_per_pass\":" << o.cols << ",\"k_per_pass\":" << o.k
+              << ",\"row_pitch_bytes\":" << o.k
+              << ",\"resident_operands\":false,\"streamed_b\":false,\"streamed_a\":true,\"resident_operand\":\"B-L2-fused\""
+              << ",\"sparse_filter\":true,\"deferred_filter\":true,\"overlapped_fold\":false,\"coalesced_fold\":false,\"gemm_includes_fold\":true"
+              << ",\"l2b_panel_n\":" << panel_n << ",\"l2b_gm_step\":" << gm_step
+              << ",\"l2b_ring_slots\":" << ring_slots << ",\"l2b_panels\":" << panels_done
+              << ",\"threshold_hits\":" << reported_hits << ",\"tiles\":" << reported_tiles
+              << ",\"passes\":" << windows << ",\"fused_stream_calls\":" << windows
+              << ",\"buffer_pool_warm\":" << (meter.warm ? "true" : "false")
+              << ",\"buffer_pool_before_bytes\":" << retained << ",\"explicit_gpu_bytes\":" << base_bytes
+              << ",\"arena_bytes\":" << arena_bytes << ",\"job_scratch_bytes\":" << scratch_bytes << ",\"filter_counter_bytes\":" << extra
+              << ",\"fold_buffer_bytes\":0,\"raw_product_buffer_bytes\":0"
+              << ",\"cublaslt_calls\":0,\"cublaslt_attempts\":0,\"cublaslt_fallback_calls\":0"
+              << ",\"cutlass_fallback_calls\":0,\"native_fallback_calls\":0,\"cublaslt_workspace_bytes\":0"
+              << ",\"free_before_buffers\":" << free_before << ",\"free_after_buffers\":" << free_after << ",\"device_total_bytes\":" << total
+              << ",\"generate_commit_s\":" << commits << ",\"regenerate_b_s\":0,\"noise_quantize_s\":" << b_prep_seconds << ",\"b_prep_s\":" << b_prep_seconds
+              << ",\"preload_s\":" << (commits + b_prep_seconds) << ",\"ticket_wall_s\":" << filter_seconds
+              << ",\"gemm_ms\":" << gemm_ms << ",\"fold_ms\":0,\"scan_wall_s\":" << wall
+              << ",\"kernel_tmac_s\":" << kernel_rate << ",\"scan_equivalent_th_s\":" << wall_rate
+              << ",\"A_commit_s\":" << std::chrono::duration<double>(a_commit_end - b_commit_end).count()
+              << ",\"B_commit_s\":" << std::chrono::duration<double>(b_commit_end - commit_begin).count()
+              << ",\"persisting_l2_bytes\":" << cache_bytes << ",\"physical_matrix_kernel_launches\":" << register_calls
+              << ",\"filter_batches\":" << filter_batches
+              << ",\"computed_output_cells\":" << reported_cells
+              << ",\"requested_native_fold\":\"" << native_fold::name(desired_fold) << "\",\"actual_native_fold\":\"" << native_fold::name(matrix.fold()) << "\""
+              << ",\"rect_fold_kernel\":\"fused\",\"operand_mode\":\"" << pearl_jobgen::operand_mode_name(operand_mode)
+              << "\",\"wide_kernel\":\"l2b-" << wk_name << "\""
+              << (live_mode ? (aborted ? ",\"aborted\":true" : ",\"aborted\":false") : "")
+              << "}\n";
+    return 0;
+}
+
 inline int run(const Options& o,WorkerBufferCache* pool) {
+    if (const int pn = l2b_fused_panel_n(o.k, o.n); pn > 0) {
+        return run_l2b_fused(o, pool, pn);
+    }
     constexpr int window_m=4096,batch=4096;
     const bool wide=o.h==16&&(o.w==48||o.w==96);
     const int window_n=(wide && ((o.cols==o.n && o.n<49152 && o.n%192==0) || (o.cols==36864 && o.n%36864==0)))?o.cols:(wide?49152:16384);
@@ -251,8 +575,8 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
     };
     size_t cache_bytes=0;
     {
-        const bool pin_b_l2 = (b_bytes <= size_t(dev.persistingL2CacheMaxSize));
-        CacheWindow cache(pin_b_l2?b:a,pin_b_l2?b_bytes:stage_bytes,dev);cache_bytes=cache.bytes();
+        const bool pin_b_l2 = (b_bytes <= (28ull << 20));
+        CacheWindow cache(pin_b_l2?b:a,pin_b_l2?b_bytes:stage_bytes,dev,pin_b_l2);cache_bytes=cache.bytes();
         column_stream::DrainOnError drain{nullptr};
         if(live_mode && (queue_slots>1 || wide || single_paired)) {
             struct LiveSlot {

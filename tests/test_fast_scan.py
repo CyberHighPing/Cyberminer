@@ -13,9 +13,10 @@ from unittest.mock import Mock, patch
 
 import fp8miner
 import lottery
-from cuda_worker import (ECO_GEOMETRY, ECO_K4_GEOMETRY, FAST_GEOMETRY, FAST_SETTINGS,
+from cuda_worker import (ECO_GEOMETRY, ECO_K2_GEOMETRY, ECO_K3_GEOMETRY, ECO_K4_GEOMETRY,
+                         ECO_L2B_GEOMETRY, FAST_GEOMETRY, FAST_SETTINGS, L2B_STREAM_COLS,
                          STREAM_COLS, STREAM_ROWS, TESTNET2_ECO_GEOMETRY, TESTNET2_GEOMETRY,
-                         WIDE_STREAM_COLS, preset_cols, preset_operand_mode, preset_strip,
+                         WIDE_STREAM_COLS, preset_cols, preset_is_l2b, preset_operand_mode, preset_strip,
                          scanner_environment, streamed_variant, validate_stream_request)
 from native_scan import Plan, check_headers, check_native_report, synthetic_headers
 
@@ -33,7 +34,7 @@ class FastScanTest(unittest.TestCase):
             self.assertEqual((ordinary.preset, ordinary.m, ordinary.n, ordinary.k),
                              ("testnet2", *TESTNET2_GEOMETRY[:3]))
             for command in (["bench"], ["mine", "--socket", "unused"]):
-                for preset in ("throughput", "eco", "speed", "eco-k4", "stock-k6", "testnet2-eco"):
+                for preset in ("throughput", "eco", "speed", "eco-k4", "eco-k3", "eco-k2", "eco-810", "stock-k6", "testnet2-eco"):
                     explicit = fp8miner.arguments([*command, "--preset", preset])
                     with self.assertRaises(fp8miner.UnsupportedPreset):
                         fp8miner.resolve_device_preset(explicit)
@@ -41,7 +42,7 @@ class FastScanTest(unittest.TestCase):
         with patch("fp8miner.subprocess.check_output", return_value="throughput 1536\n"):
             fp8miner.resolve_device_preset(ti)
             self.assertEqual(ti.strip_rows, fp8miner.FAST_STRIP_ROWS)
-            for preset in ("eco", "speed", "eco-k4", "stock-k6", "testnet2-eco"):
+            for preset in ("eco", "speed", "eco-k4", "eco-k3", "eco-k2", "eco-810", "stock-k6", "testnet2-eco"):
                 wide = fp8miner.arguments(["bench", "--preset", preset])
                 fp8miner.resolve_device_preset(wide)
                 self.assertEqual(wide.preset, preset)
@@ -208,7 +209,7 @@ class FastScanTest(unittest.TestCase):
         self.assertEqual((invalid.returncode, invalid.stdout, invalid.stderr), (2, "", error))
         result = subprocess.run([sys.executable, "-B", str(script), "mine", "--help"], capture_output=True, text=True)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
-        self.assertIn("--preset {throughput,testnet2,eco,speed,eco-k4,stock-k6,testnet2-eco}", result.stdout)
+        self.assertIn("--preset {throughput,testnet2,eco,speed,eco-k4,eco-k3,eco-k2,eco-810,eco-l2b,stock-k6,testnet2-eco}", result.stdout)
 
     def test_right_resident_edge_coverage_and_fold_fallback(self):
         for dims, strips, launches, windows in (
@@ -264,7 +265,10 @@ class FastScanTest(unittest.TestCase):
         cases = (
             ("eco", ECO_GEOMETRY, "eco-k6", "s3", 3584, 286, 3000),
             ("speed", ECO_GEOMETRY, "eco-k6", "s3-zb", 3584, 286, 3000),
-            ("eco-k4", ECO_K4_GEOMETRY, "eco-k4", "s2", 5120, 300, 4500),
+            ("eco-k4", ECO_K4_GEOMETRY, "eco-k4", "s2", 6144, 250, 4500),
+            ("eco-k3", ECO_K3_GEOMETRY, "eco-k3", "s3", 8192, 130, 3120),
+            ("eco-k2", ECO_K2_GEOMETRY, "eco-k2", "s2", 12288, 120, 4320),
+            ("eco-810", ECO_K3_GEOMETRY, "eco-k3", "s3", 8192, 130, 3120),
             ("stock-k6", ECO_GEOMETRY, "stock", "s3", 3584, 286, 3000),
             ("testnet2-eco", TESTNET2_ECO_GEOMETRY, "eco-k6", "s3", 3584, 37, 96),
         )
@@ -310,6 +314,67 @@ class FastScanTest(unittest.TestCase):
                            filter_counter_bytes=256, explicit_gpu_bytes=arena + 384)
                 check_native_report(row, plan, args, 0)
 
+    def test_v040_eco_l2b_preset_environment_report_and_quick(self):
+        args = fp8miner.arguments(["bench", "--preset", "eco-l2b"])
+        m, n, k, h, w = ECO_L2B_GEOMETRY
+        self.assertEqual((args.m, args.n, args.k, *map(int, args.tile.split("x"))), ECO_L2B_GEOMETRY)
+        self.assertEqual(args.cols_per_pass, L2B_STREAM_COLS)
+        self.assertEqual(preset_cols(ECO_L2B_GEOMETRY, "eco-l2b"), L2B_STREAM_COLS)
+        self.assertEqual(preset_cols(ECO_L2B_GEOMETRY), L2B_STREAM_COLS)
+        self.assertTrue(preset_is_l2b(args))
+        self.assertEqual(preset_operand_mode(args), "eco-k3")
+        validate_stream_request(args)
+        env = scanner_environment(args)
+        self.assertEqual(env["PEARL_OPERAND_MODE"], "eco-k3")
+        self.assertEqual(env["PEARL_WIDE_KERNEL"], "s3-zb")
+        self.assertEqual(env["PEARL_L2B_FUSED"], "6912")
+        self.assertEqual(env["PEARL_L2B_RING"], "3")
+        self.assertEqual(env["PEARL_PROOF_CHECKPOINTS"], "0")
+        pool_args = fp8miner.arguments(["pool", "--preset", "eco-l2b", "--url", "stratum+tcp://127.0.0.1:3333", "--wallet", "addr"])
+        self.assertEqual(scanner_environment(pool_args)["PEARL_PROOF_CHECKPOINTS"], "1")
+        header, chain = synthetic_headers(0x18010000)
+        plan = Plan(ECO_L2B_GEOMETRY, bytes(range(32)), header, tuple(chain))
+        windows = (m // STREAM_ROWS) * (n // L2B_STREAM_COLS)
+        macs = m * n * k
+        arena = 6912 * k + 3 * 256 * k
+        row = dict(mode="native_job", m=m, n=n, k=k, tile_h=h, tile_w=w, variant=args.variant,
+                   streamed_a=True, streamed_b=False, resident_operands=False, resident_operand="B-L2-fused",
+                   sparse_filter=True, tiles=(m // h) * (n // w), threshold_hits=0, deferred_filter=True,
+                   rows_per_pass=STREAM_ROWS, cols_per_pass=L2B_STREAM_COLS, k_per_pass=k,
+                   row_pitch_bytes=k, passes=windows, overlapped_fold=False, coalesced_fold=False,
+                   gemm_includes_fold=True, l2b_panel_n=6912, l2b_gm_step=1, l2b_ring_slots=3,
+                   l2b_panels=n // 6912, scan_wall_s=2., generate_commit_s=.01, noise_quantize_s=.01,
+                   kernel_tmac_s=macs / 1e12, scan_equivalent_th_s=macs / 2e12, gemm_ms=1000.,
+                   fold_ms=0., regenerate_b_s=0., ticket_wall_s=.01, computed_output_cells=m * n,
+                   physical_matrix_kernel_launches=n // 6912, requested_native_fold="paired",
+                   actual_native_fold="paired", fused_stream_calls=windows, raw_product_buffer_bytes=0,
+                   cublaslt_calls=0, cublaslt_attempts=0, cublaslt_fallback_calls=0,
+                   cutlass_fallback_calls=0, native_fallback_calls=0, cublaslt_workspace_bytes=0,
+                   fold_buffer_bytes=0, rect_fold_kernel="fused", arena_bytes=arena,
+                   job_scratch_bytes=128, filter_counter_bytes=256, explicit_gpu_bytes=arena + 384)
+        check_native_report(row, plan, args, 0)
+        for bad_field, bad_val in (("resident_operand", "B"), ("l2b_panels", 1), ("l2b_ring_slots", 5),
+                                   ("fold_buffer_bytes", 64), ("arena_bytes", 1024),
+                                   ("physical_matrix_kernel_launches", 1)):
+            with self.subTest(bad_field=bad_field), self.assertRaises(ValueError):
+                check_native_report({**row, bad_field: bad_val}, plan, args, 0)
+        # Non-L2B preset must reject a B-L2-fused report.
+        non_l2b = fp8miner.arguments(["bench", "--preset", "eco-k3"])
+        self.assertFalse(preset_is_l2b(non_l2b))
+        with self.assertRaises(ValueError):
+            check_native_report(row, plan, non_l2b, 0)
+        # Quick benchmark uses single 4096x6912 macro-panel; normal warm uses 16384x6912.
+        qargs = fp8miner.arguments(["bench", "--preset", "eco-l2b", "--jobs", "1", "--quick"])
+        with patch.object(fp8miner, "scanner_session", return_value=nullcontext()), \
+                patch.object(fp8miner, "scan_plan", return_value=(None, 0, None)) as scan:
+            fp8miner.benchmark(qargs)
+        self.assertEqual([c.args[0].dims for c in scan.call_args_list], [(STREAM_ROWS, L2B_STREAM_COLS, 3072, 16, 96)] * 2)
+        with patch.object(fp8miner, "scanner_session", return_value=nullcontext()), \
+                patch.object(fp8miner, "scan_plan", return_value=(None, 0, None)) as scan:
+            fp8miner.benchmark(fp8miner.arguments(["bench", "--preset", "eco-l2b", "--jobs", "1"]))
+        self.assertEqual([c.args[0].dims for c in scan.call_args_list],
+                         [(16384, L2B_STREAM_COLS, 3072, 16, 96), ECO_L2B_GEOMETRY])
+
     def test_analytic_benchmark_uses_distinct_headers_and_wide_quick(self):
         args = fp8miner.arguments(["bench", "--preset", "eco", "--jobs", "2", "--quick"])
         with patch.object(fp8miner, "scanner_session", return_value=nullcontext()), \
@@ -327,15 +392,20 @@ class FastScanTest(unittest.TestCase):
         seed_zero = bytes(32)
         seed_a = bytes((i * 37 + 11) & 0xff for i in range(32))
         seed_b = bytes([seed_a[0] ^ 1, *seed_a[1:]])
-        for mode, period, hi_blocks in (("eco-k6", 6144, 21), ("eco-k4", 4096, 13)):
+        for mode, period, n_pos, hi_blocks in (
+                ("eco-k6", 6144, 6, 21),
+                ("eco-k4", 4096, 6, 13),
+                ("eco-k3", 3072, 5, 9),
+                ("eco-k2", 2048, 5, 5)):
+            pos_end = n_pos * 32
             ra0 = analytic_row_bytes(mode, b"A")
             rb0 = analytic_row_bytes(mode, b"B")
             self.assertTrue(np.array_equal(ra0, analytic_row_bytes(mode, b"A", seed=seed_zero)))
             self.assertTrue(np.array_equal(rb0, analytic_row_bytes(mode, b"B", seed=seed_zero)))
             self.assertEqual((len(ra0), len(rb0)), (period, period))
             self.assertEqual((int(ra0[0]), int(rb0[0]), int(ra0[32]), int(rb0[32])), (122, 14, 14, 122))
-            self.assertTrue(np.all(ra0[1:192] == 14))
-            self.assertEqual(int(np.sum(rb0[192:].astype(np.int32))), 0)
+            self.assertTrue(np.all(ra0[1:pos_end] == 14))
+            self.assertEqual(int(np.sum(rb0[pos_end:].astype(np.int32))), 0)
             expected_l2 = 122 * 122 + (hi_blocks * 32 - 1) * 14 * 14 + (period - hi_blocks * 32) * 4 * 4
             for seed in (seed_zero, seed_a, seed_b):
                 ra = analytic_row_bytes(mode, b"A", seed=seed)

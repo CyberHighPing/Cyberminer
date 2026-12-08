@@ -31,6 +31,30 @@ inline bool fast_prep_enabled() {
 // 8 KiB each (16 KiB total constant memory), covering up to K = 8,192 (4k, 6k, 8k).
 __device__ __constant__ Word g_row_a[2048];
 __device__ __constant__ Word g_row_b[2048];
+__device__ __constant__ float2 g_arow_a[4096]; // Pre-scaled alpha * raw_a[2*i, 2*i+1] for K <= 8,192 (32 KiB)
+
+inline bool ensure_arow_f32(unsigned k, const Digest& seed, float alpha) {
+    static bool valid = false;
+    static int dev_c = -1, mode_c = -1;
+    static unsigned k_c = 0;
+    static float alpha_c = 0.0f;
+    static Digest seed_c{};
+    const int mode = pearl_jobgen::ablation_mode_host();
+    if (mode == 0 || k == 0 || k > 8192u || (k & 1u) != 0u) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (valid && dev_c == dev && mode_c == mode && k_c == k && alpha_c == alpha &&
+        std::memcmp(&seed_c, &seed, sizeof(Digest)) == 0) return true;
+    float2 tbl[4096];
+    for (unsigned i = 0; i < (k >> 1); ++i) {
+        const float x = float(pearl_jobgen::analytic_raw_byte(mode, seed, Side::A, 2u * i));
+        const float y = float(pearl_jobgen::analytic_raw_byte(mode, seed, Side::A, 2u * i + 1u));
+        tbl[i] = make_float2(alpha * x, alpha * y);
+    }
+    if (cudaMemcpyToSymbol(g_arow_a, tbl, size_t(k) * sizeof(float)) != cudaSuccess) return false;
+    valid = true; dev_c = dev; mode_c = mode; k_c = k; alpha_c = alpha; seed_c = seed;
+    return true;
+}
 
 struct RowCache {
     bool valid = false;
@@ -269,13 +293,74 @@ __global__ void fast_scale_leaves_l6_kernel(Digest key, Digest* __restrict__ out
     }
 }
 
+template<int Leaves, bool SideA>
+__global__ void fast_analytic_leaves_l6_odd_kernel(Size rows, Digest key, Digest* __restrict__ out_l6) {
+    static_assert(Leaves == 1 || Leaves == 3);
+    constexpr int T = Leaves * 64; // 64 rows/CTA -> 64 or 192 leaves -> 1 or 3 L6 nodes.
+    constexpr int OutPerBlock = Leaves;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int half_r = warp / Leaves;
+    const int leaf_r = warp - half_r * Leaves;
+    const Size row = Size(blockIdx.x) * 64 + Size(half_r * 32 + lane);
+    const Size index = row * Size(Leaves) + Size(leaf_r);
+    const Word* row_tbl = SideA ? g_row_a : g_row_b;
+
+    Digest state = key;
+#pragma unroll 1
+    for (unsigned b = 0; b < 16u; ++b) {
+        const Word* mp = row_tbl + unsigned(leaf_r) * 256u + b * 16u;
+        Word msg[16];
+#pragma unroll
+        for (unsigned j = 0; j < 16u; ++j) msg[j] = mp[j];
+        const Word flags = 16u | (b == 0u ? 1u : 0u) | (b == 15u ? 2u : 0u);
+        compress_fast(state.words, msg, index, 64u, flags, state.words);
+    }
+
+    __shared__ Digest s_cv[T];
+    s_cv[(half_r * 32 + lane) * Leaves + leaf_r] = state;
+    __syncthreads();
+
+#pragma unroll 1
+    for (int lvl = 0; lvl < 5; ++lvl) {
+        const int half = T >> (lvl + 1);
+        Digest tmp;
+        if (tid < half) tmp = fold_pair_fast(s_cv[2 * tid], s_cv[2 * tid + 1], key, 20u);
+        __syncthreads();
+        if (tid < half) s_cv[tid] = tmp;
+        __syncthreads();
+    }
+    if (tid < OutPerBlock) {
+        out_l6[Size(blockIdx.x) * Size(OutPerBlock) + Size(tid)] =
+            fold_pair_fast(s_cv[2 * tid], s_cv[2 * tid + 1], key, 20u);
+    }
+}
+
+inline bool can_fast_commit_plan(const pearl_jobgen::Plan& p) {
+    if (!fast_commit_enabled() || pearl_jobgen::ablation_mode_host() == 0) return false;
+    if (p.value_chunks < 128 || (p.value_chunks % 64) != 0 || p.value_bytes != p.value_chunks * 1024) return false;
+    if (p.scale_chunks < 128 || (p.scale_chunks % 128) != 0 || p.scale_bytes != p.scale_chunks * 1024) return false;
+    if (p.k == 2048 || p.k == 4096 || p.k == 6144 || p.k == 8192) return (p.rows % 32) == 0;
+    if (p.k == 1024 || p.k == 3072) return (p.rows % 64) == 0;
+    return false;
+}
+
+inline Size fast_commit_scratch_bytes(const pearl_jobgen::Plan& p) {
+    const Size l6 = p.value_chunks / 64;
+    const Size cvs = l6 + (l6 + 1) / 2 + 8;
+    return cvs * sizeof(Digest) + sizeof(pearl_jobgen::Roots) + 64;
+}
+
 inline bool try_launch_value_leaves_l6(const pearl_jobgen::Plan& p, Side side, const Digest& seed,
                                        const Digest& key, Digest* out_l6, pearl_prep::Row* row_params,
                                        Word* invalid, cudaStream_t stream, cudaError_t& err) {
     if (!fast_commit_enabled()) return false;
-    if (p.k != 2048 && p.k != 4096 && p.k != 6144 && p.k != 8192) return false;
-    if ((p.rows % 32) != 0 || p.value_chunks < 128 || (p.value_chunks % 64) != 0) return false;
+    if (p.k != 1024 && p.k != 2048 && p.k != 3072 && p.k != 4096 && p.k != 6144 && p.k != 8192) return false;
+    if (p.value_chunks < 128 || (p.value_chunks % 64) != 0) return false;
     if (p.value_bytes != p.value_chunks * 1024) return false;
+    if ((p.k == 1024 || p.k == 3072) && (p.rows % 64) != 0) return false;
+    if ((p.k == 2048 || p.k == 4096 || p.k == 6144 || p.k == 8192) && (p.rows % 32) != 0) return false;
     Word sum = 0, peak = 0;
     if (!ensure_row_const(side, p.k, seed, sum, peak)) return false;
 
@@ -285,20 +370,31 @@ inline bool try_launch_value_leaves_l6(const pearl_jobgen::Plan& p, Side side, c
         err = cudaGetLastError();
         if (err != cudaSuccess) return true;
     }
-    const unsigned grid = unsigned(p.rows / 32);
     const bool is_a = (side == Side::A);
     if (p.k == 6144) {
+        const unsigned grid = unsigned(p.rows / 32);
         if (is_a) fast_analytic_leaves_l6_kernel<6, true><<<grid, 192, 0, stream>>>(p.rows, key, out_l6);
         else      fast_analytic_leaves_l6_kernel<6, false><<<grid, 192, 0, stream>>>(p.rows, key, out_l6);
     } else if (p.k == 4096) {
+        const unsigned grid = unsigned(p.rows / 32);
         if (is_a) fast_analytic_leaves_l6_kernel<4, true><<<grid, 128, 0, stream>>>(p.rows, key, out_l6);
         else      fast_analytic_leaves_l6_kernel<4, false><<<grid, 128, 0, stream>>>(p.rows, key, out_l6);
     } else if (p.k == 8192) {
+        const unsigned grid = unsigned(p.rows / 32);
         if (is_a) fast_analytic_leaves_l6_kernel<8, true><<<grid, 256, 0, stream>>>(p.rows, key, out_l6);
         else      fast_analytic_leaves_l6_kernel<8, false><<<grid, 256, 0, stream>>>(p.rows, key, out_l6);
-    } else {
+    } else if (p.k == 2048) {
+        const unsigned grid = unsigned(p.rows / 32);
         if (is_a) fast_analytic_leaves_l6_kernel<2, true><<<grid, 64, 0, stream>>>(p.rows, key, out_l6);
         else      fast_analytic_leaves_l6_kernel<2, false><<<grid, 64, 0, stream>>>(p.rows, key, out_l6);
+    } else if (p.k == 3072) {
+        const unsigned grid = unsigned(p.rows / 64);
+        if (is_a) fast_analytic_leaves_l6_odd_kernel<3, true><<<grid, 192, 0, stream>>>(p.rows, key, out_l6);
+        else      fast_analytic_leaves_l6_odd_kernel<3, false><<<grid, 192, 0, stream>>>(p.rows, key, out_l6);
+    } else {
+        const unsigned grid = unsigned(p.rows / 64);
+        if (is_a) fast_analytic_leaves_l6_odd_kernel<1, true><<<grid, 64, 0, stream>>>(p.rows, key, out_l6);
+        else      fast_analytic_leaves_l6_odd_kernel<1, false><<<grid, 64, 0, stream>>>(p.rows, key, out_l6);
     }
     err = cudaGetLastError();
     return true;

@@ -25,6 +25,22 @@ enum class Side : unsigned char {A='A', B='B'};
 //   0  (stock)  : BLAKE3 keyed XOF triangular distribution in [-127, 127].
 //   76 (eco-k6) : Periodic K=6,144 low-power distribution (1/1 intra-K32 alternating sign on B).
 //   68 (eco-k4) : Periodic K=4,096 low-power distribution (1/1 intra-K32 alternating sign on B).
+//   83 (eco-k3) : Periodic K=3,072 hi=14 low-power distribution (2x smaller proofs, P5 810 MHz tuned).
+//   82 (eco-k2) : Periodic K=2,048 hi=14 low-power distribution (3x smaller proofs, P5 810 MHz tuned).
+struct EcoSpec {
+    unsigned k, nblk, n_pos, bulk_end;
+    signed char spk, bulk, hi;
+};
+PJ_INLINE bool get_eco_spec(int mode, EcoSpec& s) {
+    switch (mode) {
+        case 76: s = {6144u, 192u, 6u, 177u, 122, 4, 14}; return true;
+        case 68: s = {4096u, 128u, 6u, 121u, 122, 4, 14}; return true;
+        case 83: s = {3072u,  96u, 5u,  92u, 122, 4, 14}; return true;
+        case 82: s = {2048u,  64u, 5u,  64u, 122, 4, 14}; return true;
+        default: return false;
+    }
+}
+
 inline int ablation_mode_host() {
     static const int cached = []() -> int {
         const char* v = std::getenv("PEARL_OPERAND_MODE");
@@ -32,7 +48,9 @@ inline int ablation_mode_host() {
         if (!v || !*v || !std::strcmp(v, "stock") || !std::strcmp(v, "0")) return 0;
         if (!std::strcmp(v, "eco-k6") || !std::strcmp(v, "v26b_k6_i1_b14")) return 76;
         if (!std::strcmp(v, "eco-k4") || !std::strcmp(v, "v25_k4_intra1_b14")) return 68;
-        throw std::invalid_argument("unknown PEARL_OPERAND_MODE (supported: stock, eco-k6, eco-k4)");
+        if (!std::strcmp(v, "eco-k3")) return 83;
+        if (!std::strcmp(v, "eco-k2")) return 82;
+        throw std::invalid_argument("unknown PEARL_OPERAND_MODE (supported: stock, eco-k6, eco-k4, eco-k3, eco-k2)");
     }();
     return cached;
 }
@@ -40,6 +58,8 @@ inline int ablation_mode_host() {
 inline const char* operand_mode_name(int mode) {
     if (mode == 76) return "eco-k6";
     if (mode == 68) return "eco-k4";
+    if (mode == 83) return "eco-k3";
+    if (mode == 82) return "eco-k2";
     return "stock";
 }
 
@@ -66,27 +86,27 @@ PJ_INLINE bool analytic_seed_flip(const Digest& seed, unsigned c) {
 }
 
 PJ_INLINE signed char analytic_raw_byte(int mode, const Digest& seed, Side side, unsigned col) {
-    const bool is_k6 = (mode == 76);
-    const unsigned c = is_k6 ? unsigned(col % 6144u) : unsigned(col & 4095u);
+    EcoSpec sp{};
+    if (!get_eco_spec(mode, sp)) return 0;
+    const unsigned c = unsigned(col % sp.k);
     const unsigned b = c >> 5;
-    const unsigned bulk_end = is_k6 ? 177u : 121u;
-    if (c == 0u && side == Side::A) return 122;
-    if (c == 32u && side == Side::B) return 122;
-    if (b < 6u) return 14;
-    const signed char mag = (b < bulk_end) ? 4 : 14;
+    if (c == 0u && side == Side::A) return sp.spk;
+    if (c == 32u && side == Side::B) return sp.spk;
+    if (b < sp.n_pos) return sp.hi;
+    const signed char mag = (b < sp.bulk_end) ? sp.bulk : sp.hi;
     const bool base_neg = (side == Side::B) && ((c & 1u) != 0u);
     return (base_neg ^ analytic_seed_flip(seed, c)) ? static_cast<signed char>(-mag) : mag;
 }
 
 PJ_INLINE bool fill_ablation_block(int mode, const Digest& seed, Side side, Size index, Word* out8) {
-    if (mode != 76 && mode != 68) return false;
-    const bool is_k6 = (mode == 76);
-    const unsigned blk = is_k6 ? unsigned(index % 192ull) : unsigned(index & 127ull);
-    const unsigned bulk_end = is_k6 ? 177u : 121u;
-    if (blk < 6u) {
-        const std::uint8_t b0 = (blk == 0u && side == Side::A) ? 122u
-                              : (blk == 1u && side == Side::B) ? 122u : 14u;
-        constexpr Word whi = 0x0e0e0e0eu;
+    EcoSpec sp{};
+    if (!get_eco_spec(mode, sp)) return false;
+    const unsigned blk = unsigned(index % Size(sp.nblk));
+    if (blk < sp.n_pos) {
+        const std::uint8_t b0 = (blk == 0u && side == Side::A) ? std::uint8_t(sp.spk)
+                              : (blk == 1u && side == Side::B) ? std::uint8_t(sp.spk)
+                              : std::uint8_t(sp.hi);
+        const Word whi = Word(std::uint8_t(sp.hi)) * 0x01010101u;
         out8[0] = Word(b0) | (whi & 0xffffff00u);
 #ifdef __CUDACC__
 #pragma unroll
@@ -94,10 +114,10 @@ PJ_INLINE bool fill_ablation_block(int mode, const Digest& seed, Side side, Size
         for (unsigned i = 1; i < 8; ++i) out8[i] = whi;
         return true;
     }
-    const signed char mag = (blk < bulk_end) ? 4 : 14;
+    const signed char mag = (blk < sp.bulk_end) ? sp.bulk : sp.hi;
     const std::uint8_t p = static_cast<std::uint8_t>(mag);
     const std::uint8_t n = static_cast<std::uint8_t>(static_cast<signed char>(-mag));
-    if (blk < 14u) {
+    if (blk >= 6u && blk < 14u) {
         const Word flip = seed.words[blk - 6u];
 #ifdef __CUDACC__
 #pragma unroll
