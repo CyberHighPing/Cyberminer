@@ -165,6 +165,8 @@ class OverclockValidationTests(unittest.TestCase):
         )
         with mock.patch.object(sys, "platform", "linux"), \
              mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("615.71.09", (615, 71, 9))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value={"gpc_mhz": 2400, "mem_mhz": 810, "gpc_vf_offset_mhz": 0}), \
              mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 2, 0), 0, "Mock")), \
              mock.patch.object(oc_ctrl, "RmDevice", return_value=fake):
             with oc_ctrl.OverclockSession(cfg, log_stream=log):
@@ -186,6 +188,8 @@ class OverclockValidationTests(unittest.TestCase):
         cfg = oc_ctrl.OverclockConfig(xbar_ratio=0.625, domain_volt_offset_mv=-75)
         with mock.patch.object(sys, "platform", "linux"), \
              mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("615.71.09", (615, 71, 9))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value={"gpc_mhz": 2745, "mem_mhz": 810, "gpc_vf_offset_mhz": 0}), \
              mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 1, 0), 0, "Mock")), \
              mock.patch.object(oc_ctrl, "RmDevice", return_value=fake):
             with oc_ctrl.OverclockSession(cfg, log_stream=log):
@@ -202,6 +206,8 @@ class OverclockValidationTests(unittest.TestCase):
         cfg = oc_ctrl.OverclockConfig(xbar_clock_offset_mhz=-1200)
         with mock.patch.object(sys, "platform", "linux"), \
              mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("615.71.09", (615, 71, 9))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value=None), \
              mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 2, 0), 0, "Mock")), \
              mock.patch.object(oc_ctrl, "RmDevice", return_value=fake):
             with self.assertRaises(oc_ctrl.OverclockError):
@@ -209,6 +215,235 @@ class OverclockValidationTests(unittest.TestCase):
                     pass
         self.assertEqual(fake.dctrl, fake.orig_dctrl)
         self.assertTrue(fake.closed)
+
+    def test_fractional_mv_parsing_and_exact_uv_write(self):
+        self.assertEqual(oc_ctrl.mv_to_uv(-7.5), -7500)
+        self.assertEqual(oc_ctrl.mv_to_uv(-12.25), -12250)
+        self.assertEqual(oc_ctrl.format_mv(-7.5), "-7.5mV")
+        self.assertEqual(oc_ctrl.format_mv(-5.0), "-5mV")
+        for bad in ("-7.1234", "-200.1", "0.5", "nan", "inf", ""):
+            with self.assertRaises(ValueError):
+                oc_ctrl.parse_mv_offset(bad, "vcore_offset_mv", -200, 0)
+        args = fp8miner.arguments(["bench", "--vcore-offset-mv", "-7.5", "--domain-volt-offset-mv", "-12.25"])
+        self.assertEqual(args.overclock.vcore_offset_mv, -7.5)
+        self.assertEqual(args.overclock.domain_volt_offset_mv, -12.25)
+
+        fake = _FakeRm(dual_rail=False, rel_type=5)
+        log = StringIO()
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("615.71.09", (615, 71, 9))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value=None), \
+             mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 2, 0), 0, "Mock")), \
+             mock.patch.object(oc_ctrl, "RmDevice", return_value=fake):
+            with oc_ctrl.OverclockSession(args.overclock, log_stream=log):
+                self.assertEqual(struct.unpack_from("<i", fake.dctrl, oc_ctrl._DCTRL_HDR + 16)[0], -7500)
+        self.assertIn("vcore=-7.5mV", log.getvalue())
+        self.assertEqual(fake.dctrl, fake.orig_dctrl)
+
+    def test_driver_branch_policy_and_595_hang_guard(self):
+        cases = [
+            ("580.95.01", "unsupported", False, False),
+            ("595.45.04", "unsafe_hang", False, False),
+            ("610.50.00", "conservative", True, False),
+            ("615.71.09", "full", True, True),
+            ("620.12.01", "conservative", True, False),
+            ("630.01.00", "unverified", False, False),
+        ]
+        for ver, status, allow_rm, allow_full in cases:
+            pol = oc_ctrl.classify_driver_branch(oc_ctrl.parse_driver_version(f"NVRM version: NVIDIA {ver} Release"))
+            self.assertEqual((pol.status, pol.allows_rm_write, pol.allows_full_undervolt), (status, allow_rm, allow_full))
+
+        args_eco = fp8miner.arguments(["bench", "--eco-level", "sweet"])
+        self.assertEqual(args_eco.preset, "eco-l2b-k2")
+        log = StringIO()
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("595.45.04", (595, 45, 4))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value=None), \
+             mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 2, 0), 0, "Mock")), \
+             mock.patch.object(oc_ctrl, "RmDevice", side_effect=AssertionError("must not touch RM on 595.x")):
+            with oc_ctrl.OverclockSession(args_eco.overclock, log_stream=log):
+                pass
+        self.assertIn("risks GPU hang", log.getvalue())
+
+        args_raw = fp8miner.arguments(["bench", "--vcore-offset-mv", "-5"])
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("595.45.04", (595, 45, 4))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value=None), \
+             mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 2, 0), 0, "Mock")), \
+             mock.patch.object(oc_ctrl, "RmDevice", side_effect=AssertionError("must not touch RM on 595.x")):
+            with self.assertRaises(oc_ctrl.OverclockError):
+                with oc_ctrl.OverclockSession(args_raw.overclock, log_stream=StringIO()):
+                    pass
+
+    def test_eco_level_610_conservative_downgrade_and_615_guardrails(self):
+        args = fp8miner.arguments(["bench", "--eco-level", "2"])
+        self.assertEqual(args.overclock.eco_level, "sweet")
+        self.assertEqual(args.preset, "eco-l2b-k2")
+        fake = _FakeRm(dual_rail=False, rel_type=5)
+        log = StringIO()
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("610.50.00", (610, 50, 0))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value={"gpc_mhz": 2400, "mem_mhz": 810, "gpc_vf_offset_mhz": 0}), \
+             mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 2, 0), 0, "Mock")), \
+             mock.patch.object(oc_ctrl, "RmDevice", return_value=fake):
+            with oc_ctrl.OverclockSession(args.overclock, log_stream=log):
+                self.assertEqual(struct.unpack_from("<i", fake.dctrl, oc_ctrl._DCTRL_HDR + 16)[0], 0)
+                self.assertEqual(struct.unpack_from("<i", fake.dctrl, oc_ctrl._DCTRL_HDR + 0x40 + 12)[0], -600000)
+                self.assertEqual(struct.unpack_from("<i", fake.dctrl, oc_ctrl._DCTRL_HDR + 3 * 0x40 + 12)[0], -600000)
+                self.assertEqual(struct.unpack_from("<i", fake.dctrl, oc_ctrl._DCTRL_HDR + 3 * 0x40 + 16)[0], 0)
+                self.assertEqual(struct.unpack_from("<i", fake.dctrl, oc_ctrl._DCTRL_HDR + 4 * 0x40 + 12)[0], 0)
+        self.assertIn("downgrades --eco-level sweet -> 1/mild", log.getvalue())
+
+        args_crown = fp8miner.arguments(["bench", "--eco-level", "crown"])
+        self.assertEqual(args_crown.preset, "eco-l2b")
+        fake2 = _FakeRm(dual_rail=False, rel_type=5)
+        log2 = StringIO()
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("615.71.09", (615, 71, 9))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value={"gpc_mhz": 2745, "mem_mhz": 810, "gpc_vf_offset_mhz": 520}), \
+             mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 2, 0), 0, "Mock")), \
+             mock.patch.object(oc_ctrl, "RmDevice", return_value=fake2):
+            with oc_ctrl.OverclockSession(args_crown.overclock, log_stream=log2):
+                self.assertEqual(struct.unpack_from("<i", fake2.dctrl, oc_ctrl._DCTRL_HDR + 16)[0], 0)
+                self.assertEqual(struct.unpack_from("<i", fake2.dctrl, oc_ctrl._DCTRL_HDR + 0x40 + 12)[0], -870000)
+                self.assertEqual(struct.unpack_from("<i", fake2.dctrl, oc_ctrl._DCTRL_HDR + 3 * 0x40 + 12)[0], -1000000)
+                self.assertEqual(struct.unpack_from("<i", fake2.dctrl, oc_ctrl._DCTRL_HDR + 3 * 0x40 + 16)[0], 40000)
+                self.assertEqual(struct.unpack_from("<i", fake2.dctrl, oc_ctrl._DCTRL_HDR + 4 * 0x40 + 12)[0], 0)
+        self.assertIn("downgrading to 2/sweet", log2.getvalue())
+
+        args_deep = fp8miner.arguments(["bench", "--eco-level", "deep", "--apply-clocks"])
+        self.assertEqual(args_deep.preset, "eco-l2b-k2")
+        self.assertEqual(args_deep.overclock.lock_core_mhz, 2580)
+        self.assertEqual(args_deep.overclock.core_offset_mhz, 555)
+        fake_deep = _FakeRm(dual_rail=False, rel_type=5)
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("615.71.09", (615, 71, 9))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value={"gpc_mhz": 2580, "mem_mhz": 810, "gpc_vf_offset_mhz": 555}), \
+             mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 2, 0), 0, "Mock")), \
+             mock.patch.object(oc_ctrl, "RmDevice", return_value=fake_deep):
+            deep_rm_only = fp8miner.arguments(["bench", "--eco-level", "deep"]).overclock
+            with oc_ctrl.OverclockSession(deep_rm_only, log_stream=StringIO()):
+                self.assertEqual(struct.unpack_from("<i", fake_deep.dctrl, oc_ctrl._DCTRL_HDR + 16)[0], -2500)
+                self.assertEqual(struct.unpack_from("<i", fake_deep.dctrl, oc_ctrl._DCTRL_HDR + 0x40 + 12)[0], -800000)
+                self.assertEqual(struct.unpack_from("<i", fake_deep.dctrl, oc_ctrl._DCTRL_HDR + 3 * 0x40 + 12)[0], -1000000)
+                self.assertEqual(struct.unpack_from("<i", fake_deep.dctrl, oc_ctrl._DCTRL_HDR + 3 * 0x40 + 16)[0], 25000)
+
+        args_ext = fp8miner.arguments(["bench", "--eco-level", "5"])
+        fake3 = _FakeRm(dual_rail=False, rel_type=5)
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("615.71.09", (615, 71, 9))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value={"gpc_mhz": 1725, "mem_mhz": 810, "gpc_vf_offset_mhz": 660}), \
+             mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 2, 0), 0, "Mock")), \
+             mock.patch.object(oc_ctrl, "RmDevice", return_value=fake3):
+            with oc_ctrl.OverclockSession(args_ext.overclock, log_stream=StringIO()):
+                self.assertEqual(struct.unpack_from("<i", fake3.dctrl, oc_ctrl._DCTRL_HDR + 16)[0], -25000)
+                self.assertEqual(struct.unpack_from("<i", fake3.dctrl, oc_ctrl._DCTRL_HDR + 0x40 + 12)[0], -295000)
+                self.assertEqual(struct.unpack_from("<i", fake3.dctrl, oc_ctrl._DCTRL_HDR + 3 * 0x40 + 12)[0], -495000)
+                self.assertEqual(struct.unpack_from("<i", fake3.dctrl, oc_ctrl._DCTRL_HDR + 4 * 0x40 + 12)[0], 0)
+
+    def test_sys_volt_and_aux_volt_offsets_and_bounds(self):
+        for bad in (dict(sys_volt_offset_mv=-1), dict(sys_volt_offset_mv=100.5),
+                    dict(aux_volt_offset_mv=-0.5), dict(aux_volt_offset_mv=101)):
+            with self.assertRaises(ValueError):
+                oc_ctrl.OverclockConfig(**bad)
+        args = fp8miner.arguments(["bench", "--sys-volt-offset-mv", "50", "--aux-volt-offset-mv", "25.5"])
+        self.assertEqual(args.overclock.sys_volt_offset_mv, 50.0)
+        self.assertEqual(args.overclock.aux_volt_offset_mv, 25.5)
+        fake = _FakeRm(dual_rail=False, rel_type=5)
+        log = StringIO()
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("615.71.09", (615, 71, 9))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value=None), \
+             mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 2, 0), 0, "Mock")), \
+             mock.patch.object(oc_ctrl, "RmDevice", return_value=fake):
+            with oc_ctrl.OverclockSession(args.overclock, log_stream=log):
+                self.assertEqual(struct.unpack_from("<i", fake.dctrl, oc_ctrl._DCTRL_HDR + 3 * 0x40 + 16)[0], 50000)
+                self.assertEqual(struct.unpack_from("<i", fake.dctrl, oc_ctrl._DCTRL_HDR + 4 * 0x40 + 16)[0], 25500)
+        self.assertEqual(fake.dctrl, fake.orig_dctrl)
+        self.assertIn("SYS.r0=+50mV", log.getvalue())
+        self.assertIn("AUX20.r0=+25.5mV", log.getvalue())
+
+    def test_eco_level_apply_clocks_order_override_and_device_arg(self):
+        args = fp8miner.arguments([
+            "pool", "--url", "stratum+tcp://127.0.0.1:3333", "--wallet", "w",
+            "--device", "2", "--preset", "eco-k4", "--eco-level", "sweet",
+            "--apply-clocks", "--vcore-offset-mv", "-7.5", "--core-offset-mhz", "500",
+        ])
+        self.assertEqual(args.device, 2)
+        self.assertEqual(args.preset, "eco-k4")
+        self.assertEqual(args.overclock.vcore_offset_mv, -7.5)
+        self.assertEqual(args.overclock.core_offset_mhz, 500)
+        self.assertEqual(args.overclock.lock_core_mhz, 2745)
+        self.assertEqual(args.overclock.lock_mem_mhz, 810)
+
+        events = []
+        class _FakeNvml:
+            def __init__(self, pci): events.append(("open", pci))
+            def get_clocks_and_offset(self): return {"gpc_mhz": 2400, "mem_mhz": 810, "gpc_vf_offset_mhz": 100}
+            def set_vf_offset(self, m): events.append(("vf", m))
+            def reset_locked_gpu_clock(self): events.append(("rgc",))
+            def set_locked_mem_clock(self, m): events.append(("lmc", m))
+            def set_locked_gpu_clock(self, m): events.append(("lgc", m))
+            def reset_locked_mem_clock(self): events.append(("rmc",))
+            def close(self): events.append(("close",))
+
+        fake_rm = _FakeRm(dual_rail=False, rel_type=5)
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("615.71.09", (615, 71, 9))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value={"gpc_mhz": 2400, "mem_mhz": 810, "gpc_vf_offset_mhz": 100}), \
+             mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 5, 0), 2, "Mock")) as rmock, \
+             mock.patch.object(oc_ctrl, "NvmlDevice", _FakeNvml), \
+             mock.patch.object(oc_ctrl, "RmDevice", return_value=fake_rm), \
+             mock.patch.object(oc_ctrl.time, "sleep", return_value=None):
+            with oc_ctrl.OverclockSession(args.overclock, device=args.device, log_stream=StringIO()):
+                self.assertEqual(struct.unpack_from("<i", fake_rm.dctrl, oc_ctrl._DCTRL_HDR + 16)[0], -7500)
+            rmock.assert_called_once_with(device=2)
+        self.assertEqual(events[1:5], [("vf", 0), ("rgc",), ("lmc", 810), ("lgc", 2745)])
+        self.assertEqual(events[-5:], [("vf", 0), ("rgc",), ("rmc",), ("vf", 100), ("close",)])
+
+    def test_raw_vcore_high_clock_pmu_vmin_guard(self):
+        fake = _FakeRm(dual_rail=False, rel_type=5)
+        cfg_bad = oc_ctrl.OverclockConfig(vcore_offset_mv=-12.25)
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("615.71.09", (615, 71, 9))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value={"gpc_mhz": 2797, "mem_mhz": 810, "gpc_vf_offset_mhz": 499}), \
+             mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 2, 0), 2, "Mock")), \
+             mock.patch.object(oc_ctrl, "RmDevice", side_effect=AssertionError("must block before RM write")):
+            with self.assertRaises(oc_ctrl.OverclockError):
+                with oc_ctrl.OverclockSession(cfg_bad, log_stream=StringIO()):
+                    pass
+
+        # Explicit vcore override on --eco-level is also guarded!
+        args_bad = fp8miner.arguments(["bench", "--eco-level", "sweet", "--vcore-offset-mv", "-12.25"])
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("615.71.09", (615, 71, 9))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value={"gpc_mhz": 2797, "mem_mhz": 810, "gpc_vf_offset_mhz": 499}), \
+             mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 2, 0), 2, "Mock")), \
+             mock.patch.object(oc_ctrl, "RmDevice", side_effect=AssertionError("must block before RM write")):
+            with self.assertRaises(oc_ctrl.OverclockError):
+                with oc_ctrl.OverclockSession(args_bad.overclock, log_stream=StringIO()):
+                    pass
+
+        cfg_ok = oc_ctrl.OverclockConfig(vcore_offset_mv=-7.5)
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("615.71.09", (615, 71, 9))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value={"gpc_mhz": 2797, "mem_mhz": 810, "gpc_vf_offset_mhz": 499}), \
+             mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 2, 0), 2, "Mock")), \
+             mock.patch.object(oc_ctrl, "RmDevice", return_value=fake):
+            with oc_ctrl.OverclockSession(cfg_ok, log_stream=StringIO()):
+                self.assertEqual(struct.unpack_from("<i", fake.dctrl, oc_ctrl._DCTRL_HDR + 16)[0], -7500)
 
 
 if __name__ == "__main__":

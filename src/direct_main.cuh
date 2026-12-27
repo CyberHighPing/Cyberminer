@@ -90,6 +90,17 @@ __device__ __forceinline__ void scaled_multiply32(float (&d)[4],const Word (&a)[
     }
 }
 
+__device__ __forceinline__ void scaled_multiply32_mem(float (&d)[4],const Word (&a)[4],const Word (&b)[2]){
+    constexpr Word alpha=0xfeu, beta=0x0u;
+    constexpr unsigned short zero=0,select_a=0,select_b=0;
+    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13},{%14},{%18,%15},{%16},{%17,%15};"
+                 :"=f"(d[0]),"=f"(d[1]),"=f"(d[2]),"=f"(d[3])
+                 :"r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(b[0]),"r"(b[1]),
+                  "f"(d[0]),"f"(d[1]),"f"(d[2]),"f"(d[3]),"r"(alpha),"h"(zero),"r"(beta),"h"(select_b),"h"(select_a)
+                 :"memory");
+}
+
 template<int L,int W,int Order=0,int Fold=0,bool PairColumns=false> __global__ __launch_bounds__(256,1) void scan_window(const __grid_constant__ CUtensorMap a,
         const __grid_constant__ CUtensorMap b,Word* output,int m,int n,int k,int fold_cols,const Byte* panel_b){
     extern __shared__ __align__(1024) Byte ring[];
@@ -265,18 +276,26 @@ template<int L,int W,int Order=0,int Fold=0,bool PairColumns=false> __global__ _
 #include "reg_paired_k32.cuh"
 #include "wide_tickets.cuh"
 #include "wide_tickets_sm120.cuh"
+#include "wide_lds128_sm120.cuh"
 #include "wide_l2b_sm120.cuh"
+#include "wide_l2b_w8_224_sm120.cuh"
 
-// Wide-ticket kernel selection: 0=ref, 1=auto, 11=s2, 36=s3, 43=s3-zb.
+// Wide-ticket kernel selection: 0=ref, 1=auto, 11=s2, 12=s2-zb, 13=s2-zb-snk, 14=s2-zb-bo, 36=s3, 43=s3-zb, 44=s3-zb-snk, 45=s3-zb-bo.
 inline int wide_kernel_setting(){
     const char* s=std::getenv("PEARL_WIDE_KERNEL");
     if(s && *s){
         if(!std::strcmp(s,"auto"))return 1;
         if(!std::strcmp(s,"s3"))return 36;
         if(!std::strcmp(s,"s3-zb"))return 43;
+        if(!std::strcmp(s,"s3-zb-snk"))return 44;
+        if(!std::strcmp(s,"s3-zb-bo"))return 45;
         if(!std::strcmp(s,"s2"))return 11;
+        if(!std::strcmp(s,"s2-zb"))return 12;
+        if(!std::strcmp(s,"s2-zb-snk"))return 13;
+        if(!std::strcmp(s,"s2-zb-bo"))return 14;
+        if(!std::strcmp(s,"s2-zb-noovl"))return 15;
         if(!std::strcmp(s,"ref")||!std::strcmp(s,"0")||!std::strcmp(s,"off"))return 0;
-        throw std::invalid_argument("PEARL_WIDE_KERNEL must be auto, s3, s3-zb, s2, or ref");
+        throw std::invalid_argument("PEARL_WIDE_KERNEL must be auto, s3, s3-zb(-snk/-bo), s2, s2-zb(-snk/-bo/-noovl), or ref");
     }
     const char* leg=std::getenv("PEARL_WIDE_V15");
     if(leg && *leg){
@@ -295,10 +314,10 @@ inline int resolve_wide_kernel(int sel,int k){
         if(k>=256 && (k%128)==0)return 11;
         return 0;
     }
-    if((sel==36||sel==43) && (k<384 || (k%192)!=0))
+    if((sel==36||sel==43||sel==44||sel==45) && (k<384 || (k%192)!=0))
         throw std::invalid_argument("wide kernel s3/s3-zb requires K >= 384 and K % 192 == 0");
-    if(sel==11 && (k<256 || (k%128)!=0))
-        throw std::invalid_argument("wide kernel s2 requires K >= 256 and K % 128 == 0");
+    if((sel==11||sel==12||sel==13||sel==14||sel==15) && (k<256 || (k%128)!=0))
+        throw std::invalid_argument("wide kernel s2/s2-zb requires K >= 256 and K % 128 == 0");
     return sel;
 }
 
@@ -306,7 +325,13 @@ inline const char* wide_kernel_name(int sel,int k){
     const int eff=resolve_wide_kernel(sel,k);
     if(eff==36)return "s3";
     if(eff==43)return "s3-zb";
+    if(eff==44)return "s3-zb-snk";
+    if(eff==45)return "s3-zb-bo";
     if(eff==11)return "s2";
+    if(eff==12)return "s2-zb";
+    if(eff==13)return "s2-zb-snk";
+    if(eff==14)return "s2-zb-bo";
+    if(eff==15)return "s2-zb-noovl";
     return "ref";
 }
 
@@ -322,6 +347,30 @@ inline int b_prefetch_setting(){
     if(!s||!*s||!std::strcmp(s,"0")||!std::strcmp(s,"off"))return 0;
     for(int v=1;v<=3;++v)if(std::to_string(v)==s)return v;
     throw std::invalid_argument("PEARL_B_PREFETCH must be 0..3");
+}
+
+inline bool l2b_cache_ea_setting(){
+    const char* s=std::getenv("PEARL_L2B_CACHE_EA");
+    if(!s||!*s)return true;
+    if(!std::strcmp(s,"1")||!std::strcmp(s,"on")||!std::strcmp(s,"true"))return true;
+    if(!std::strcmp(s,"0")||!std::strcmp(s,"off")||!std::strcmp(s,"false"))return false;
+    throw std::invalid_argument("PEARL_L2B_CACHE_EA must be 0/off or 1/on");
+}
+
+inline int l2b_swz_setting(){
+    const char* s=std::getenv("PEARL_L2B_SWZ");
+    if(!s||!*s||!std::strcmp(s,"0")||!std::strcmp(s,"off"))return 0;
+    int v=std::atoi(s);
+    if(v<0||v>4)throw std::invalid_argument("PEARL_L2B_SWZ must be 0..4");
+    return v;
+}
+
+inline int l2b_stagger_ns_setting(){
+    const char* s=std::getenv("PEARL_L2B_STAGGER");
+    if(!s||!*s||!std::strcmp(s,"0")||!std::strcmp(s,"off"))return 0;
+    int v=std::atoi(s);
+    if(v<0||v>50000)throw std::invalid_argument("PEARL_L2B_STAGGER must be 0..50000 (ns per wave)");
+    return v;
 }
 
 inline int paired_k32_setting(){
@@ -357,6 +406,35 @@ struct Descriptor {
         }
         previous=data;old_count=count;old_k=k;old_width=physical_width;
     }
+    void bind_frag128(const Driver& api,const Byte* data,int num_tiles,int steps,int box_h,int box_w=128){
+        const int key=(box_h<<12)|box_w;
+        if(!previous||old_count!=num_tiles||old_k!=steps||old_width!=key){
+            if(box_w==1024){
+                const int bh=box_h>>3;
+                cuuint64_t size[2]={256ull,cuuint64_t(num_tiles)*cuuint64_t(steps)*cuuint64_t(bh)},stride[1]={1024ull};
+                cuuint32_t box[2]={256u,static_cast<cuuint32_t>(bh)},increments[2]={1,1};
+                check_driver(api.encode(&map,CU_TENSOR_MAP_DATA_TYPE_UINT32,2,const_cast<Byte*>(data),size,stride,box,increments,
+                    CU_TENSOR_MAP_INTERLEAVE_NONE,CU_TENSOR_MAP_SWIZZLE_NONE,tma_l2_promo(1024),
+                    CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE),"encode frag1024 2d tensor map");
+            }else if(box_w==256){
+                const int bh=box_h>>1;
+                cuuint64_t size[2]={256ull,cuuint64_t(num_tiles)*cuuint64_t(steps)*cuuint64_t(bh)},stride[1]={256ull};
+                cuuint32_t box[2]={256u,static_cast<cuuint32_t>(bh)},increments[2]={1,1};
+                check_driver(api.encode(&map,CU_TENSOR_MAP_DATA_TYPE_UINT8,2,const_cast<Byte*>(data),size,stride,box,increments,
+                    CU_TENSOR_MAP_INTERLEAVE_NONE,CU_TENSOR_MAP_SWIZZLE_NONE,tma_l2_promo(256),
+                    CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE),"encode frag256 2d tensor map");
+            }else{
+                cuuint64_t size[2]={128ull,cuuint64_t(num_tiles)*cuuint64_t(steps)*cuuint64_t(box_h)},stride[1]={128ull};
+                cuuint32_t box[2]={128u,static_cast<cuuint32_t>(box_h)},increments[2]={1,1};
+                check_driver(api.encode(&map,CU_TENSOR_MAP_DATA_TYPE_UINT8,2,const_cast<Byte*>(data),size,stride,box,increments,
+                    CU_TENSOR_MAP_INTERLEAVE_NONE,CU_TENSOR_MAP_SWIZZLE_NONE,tma_l2_promo(128),
+                    CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE),"encode frag128 2d tensor map");
+            }
+        }else if(previous!=data){
+            check_driver(api.replace(&map,const_cast<Byte*>(data)),"update frag128 2d tensor map address");
+        }
+        previous=data;old_count=num_tiles;old_k=steps;old_width=key;
+    }
 };
 
 inline int selected_grid(){
@@ -368,14 +446,28 @@ inline int selected_grid(){
     throw std::invalid_argument("unknown B reuse grid");
 }
 
+inline int cached_sm_count() {
+    static int s_dev = -1, s_sms = 36;
+    int cur = 0;
+    if (cudaGetDevice(&cur) == cudaSuccess && cur != s_dev) {
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, cur) == cudaSuccess && sms > 0) {
+            s_sms = sms;
+            s_dev = cur;
+        }
+    }
+    return s_sms;
+}
+
 class Plan {
     const int grid_=selected_grid();
     const bool pair_columns_;
-    Descriptor left_,right_,tail_right_;
+    Descriptor left_,right_,tail_right_,left_f128_,right_f128_;
     int k_=0;std::size_t calls_=0;
     unsigned reg_configured_=0;
     unsigned wide_configured_=0;
     unsigned l2b_configured_=0;
+    std::uint64_t lds128_configured_=0;
     size_t paired_k32_calls_=0;int paired_k32_group_=0;
 public:
     explicit Plan(bool pair_columns=false):pair_columns_(pair_columns){}
@@ -387,13 +479,96 @@ public:
                               int first_col=0,int full_fold_cols=0){
         if(grid_!=1||m%tile_m||n%tile_n||first%16||first_col%Width||paired_k32_setting()!=2)
             throw std::invalid_argument("incomplete physical wide-ticket K32 grid");
-        static const Driver api;
-        left_.bind(api,a,m,k,tile_m,128);
-        right_.bind(api,b,n,k,tile_n,256);
         const int pitch=full_fold_cols?full_fold_cols:n/Width;
         const int eff=materialize?0:resolve_wide_kernel(wide_kernel_setting(),k);
         constexpr int ep_smem=(Width==48)?8192:4096;
-        const int blocks=std::min(36,(m/tile_m)*(n/tile_n));
+        const int blocks=std::min(cached_sm_count(),(m/tile_m)*(n/tile_n));
+        if(analytic_fast::lds128_mode_enabled()){
+            if(materialize || eff==0) throw std::invalid_argument("PEARL_SMEM_LOAD=lds128 does not support ref/materialize");
+            const int hint=analytic_fast::tma_hint_setting();
+            if(analytic_fast::tma_2d_enabled() && (eff==11 || eff==12 || eff==14 || eff==15)){
+                static const Driver api;
+                left_f128_.bind_frag128(api,a,m/tile_m,k/bk,128);
+                right_f128_.bind_frag128(api,b,n/tile_n,k/bk,96);
+                if(eff==11 || eff==15){
+                    const int smem=2*stage_bytes+ep_smem+16384;
+                    auto launch_2dn=[&](auto fn,unsigned bit){
+                        if(!(lds128_configured_&bit)){
+                            check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure wide s2-noovl lds128 2d");
+                            lds128_configured_|=bit;
+                        }
+                        fn<<<blocks,384,smem>>>(
+                            left_f128_.map,right_f128_.map,m,n,k,pitch,first/16,job,hits,target,capacity,first_col/Width,tile_swizzle_setting(),b_prefetch_setting());
+                    };
+                    if(eff==15) launch_2dn(scan_wide_tickets_s2_zb_lds128_2d<Width,2,false>, (Width==48)?65536u:131072u);
+                    else        launch_2dn(scan_wide_tickets_s2_zb_lds128_2d<Width,0,false>, (Width==48)?262144u:524288u);
+                    check_cuda(cudaGetLastError(),"launch wide s2-noovl lds128 2d");
+                }else{
+                    constexpr int tr_2k=(Width==96)?16384:0;
+                    const int smem=2*stage_bytes+ep_smem+tr_2k;
+                    auto launch_2d=[&](auto fn,unsigned bit){
+                        if(!(lds128_configured_&bit)){
+                            check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure wide s2-zb lds128 2d");
+                            lds128_configured_|=bit;
+                        }
+                        fn<<<blocks,384,smem>>>(
+                            left_f128_.map,right_f128_.map,m,n,k,pitch,first/16,job,hits,target,capacity,first_col/Width,tile_swizzle_setting(),b_prefetch_setting());
+                    };
+                    if(eff==14) launch_2d(scan_wide_tickets_s2_zb_lds128_2d<Width,2,true>, (Width==48)?1048576u:2097152u);
+                    else        launch_2d(scan_wide_tickets_s2_zb_lds128_2d<Width,0,true>, (Width==48)?4194304u:8388608u);
+                    check_cuda(cudaGetLastError(),"launch wide s2-zb lds128 2d");
+                }
+                ++calls_;++paired_k32_calls_;paired_k32_group_=2;
+                return;
+            }
+            if(eff==36||eff==43||eff==44||eff==45){
+                constexpr int tr_1k=(Width==96)?8192:0;
+                const int smem=3*stage_bytes+ep_smem+tr_1k;
+                auto launch_s3=[&](auto fn,unsigned bit){
+                    if(!(lds128_configured_&bit)){
+                        check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure wide s3-zb lds128");
+                        lds128_configured_|=bit;
+                    }
+                    fn<<<blocks,384,smem>>>(
+                        a,b,m,n,k,pitch,first/16,job,hits,target,capacity,first_col/Width,tile_swizzle_setting(),b_prefetch_setting(),hint);
+                };
+                if(eff==45) launch_s3(scan_wide_tickets_s3_zb_lds128<Width,2>, (Width==48)?1u:2u);
+                else        launch_s3(scan_wide_tickets_s3_zb_lds128<Width,0>, (Width==48)?4u:8u);
+                check_cuda(cudaGetLastError(),"launch wide s3-zb lds128");
+            }else if(eff==11||eff==15){
+                const int smem=2*stage_bytes+ep_smem+16384;
+                auto launch_s2n=[&](auto fn,unsigned bit){
+                    if(!(lds128_configured_&bit)){
+                        check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure wide s2-noovl lds128");
+                        lds128_configured_|=bit;
+                    }
+                    fn<<<blocks,384,smem>>>(
+                        a,b,m,n,k,pitch,first/16,job,hits,target,capacity,first_col/Width,tile_swizzle_setting(),b_prefetch_setting(),hint);
+                };
+                if(eff==15) launch_s2n(scan_wide_tickets_s2_zb_lds128<Width,2,false>, (Width==48)?16u:32u);
+                else        launch_s2n(scan_wide_tickets_s2_zb_lds128<Width,0,false>, (Width==48)?64u:128u);
+                check_cuda(cudaGetLastError(),"launch wide s2-noovl lds128");
+            }else{
+                constexpr int tr_2k=(Width==96)?16384:0;
+                const int smem=2*stage_bytes+ep_smem+tr_2k;
+                auto launch_s2=[&](auto fn,unsigned bit){
+                    if(!(lds128_configured_&bit)){
+                        check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure wide s2-zb lds128");
+                        lds128_configured_|=bit;
+                    }
+                    fn<<<blocks,384,smem>>>(
+                        a,b,m,n,k,pitch,first/16,job,hits,target,capacity,first_col/Width,tile_swizzle_setting(),b_prefetch_setting(),hint);
+                };
+                if(eff==14) launch_s2(scan_wide_tickets_s2_zb_lds128<Width,2,true>, (Width==48)?256u:512u);
+                else        launch_s2(scan_wide_tickets_s2_zb_lds128<Width,0,true>, (Width==48)?1024u:2048u);
+                check_cuda(cudaGetLastError(),"launch wide s2-zb lds128");
+            }
+            ++calls_;++paired_k32_calls_;paired_k32_group_=2;
+            return;
+        }
+        static const Driver api;
+        left_.bind(api,a,m,k,tile_m,128);
+        right_.bind(api,b,n,k,tile_n,256);
         if(eff==36){
             constexpr int tr_1k=(Width==96)?8192:0;
             const int smem=3*stage_bytes+ep_smem+tr_1k;
@@ -405,17 +580,46 @@ public:
             scan_wide_tickets_s3_ovl10<Width><<<blocks,384,smem>>>(
                 left_.map,right_.map,m,n,k,pitch,first/16,job,hits,target,capacity,first_col/Width,tile_swizzle_setting(),b_prefetch_setting());
             check_cuda(cudaGetLastError(),"launch wide s3 kernel");
-        }else if(eff==43){
+        }else if(eff==43||eff==44||eff==45){
             constexpr int tr_1k=(Width==96)?8192:0;
             const int smem=3*stage_bytes+ep_smem+tr_1k;
-            constexpr unsigned flag=(Width==48)?4u:8u;
+            auto launch_s3zb=[&](auto fn,unsigned flag){
+                if(!(wide_configured_&flag)){
+                    check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure wide s3-zb kernel");
+                    wide_configured_|=flag;
+                }
+                fn<<<blocks,384,smem>>>(
+                    left_.map,right_.map,m,n,k,pitch,first/16,job,hits,target,capacity,first_col/Width,tile_swizzle_setting(),b_prefetch_setting());
+            };
+            if(eff==43)      launch_s3zb(scan_wide_tickets_s3_zb_ovl10<Width,0>, (Width==48)?4u:8u);
+            else if(eff==44) launch_s3zb(scan_wide_tickets_s3_zb_ovl10<Width,1>, (Width==48)?64u:128u);
+            else             launch_s3zb(scan_wide_tickets_s3_zb_ovl10<Width,2>, (Width==48)?256u:512u);
+            check_cuda(cudaGetLastError(),"launch wide s3-zb kernel");
+        }else if(eff==12||eff==13||eff==14){
+            constexpr int tr_1k=(Width==96)?8192:0;
+            const int smem=2*stage_bytes+ep_smem+tr_1k;
+            auto launch_s2zb=[&](auto fn,unsigned flag){
+                if(!(wide_configured_&flag)){
+                    check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure wide s2-zb kernel");
+                    wide_configured_|=flag;
+                }
+                fn<<<blocks,384,smem>>>(
+                    left_.map,right_.map,m,n,k,pitch,first/16,job,hits,target,capacity,first_col/Width,tile_swizzle_setting(),b_prefetch_setting());
+            };
+            if(eff==12)      launch_s2zb(scan_wide_tickets_s2_zb_ovl10<Width,0>, (Width==48)?1024u:2048u);
+            else if(eff==13) launch_s2zb(scan_wide_tickets_s2_zb_ovl10<Width,1>, (Width==48)?4096u:8192u);
+            else             launch_s2zb(scan_wide_tickets_s2_zb_ovl10<Width,2>, (Width==48)?16384u:32768u);
+            check_cuda(cudaGetLastError(),"launch wide s2-zb kernel");
+        }else if(eff==15){
+            const int smem=2*stage_bytes+ep_smem+16384;
+            constexpr unsigned flag=(Width==48)?65536u:131072u;
             if(!(wide_configured_&flag)){
-                check_cuda(cudaFuncSetAttribute(scan_wide_tickets_s3_zb_ovl10<Width>,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure wide s3-zb kernel");
+                check_cuda(cudaFuncSetAttribute(scan_wide_tickets_s2_zb_ovl10<Width,0,false>,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure wide s2-zb-noovl kernel");
                 wide_configured_|=flag;
             }
-            scan_wide_tickets_s3_zb_ovl10<Width><<<blocks,384,smem>>>(
+            scan_wide_tickets_s2_zb_ovl10<Width,0,false><<<blocks,384,smem>>>(
                 left_.map,right_.map,m,n,k,pitch,first/16,job,hits,target,capacity,first_col/Width,tile_swizzle_setting(),b_prefetch_setting());
-            check_cuda(cudaGetLastError(),"launch wide s3-zb kernel");
+            check_cuda(cudaGetLastError(),"launch wide s2-zb-noovl kernel");
         }else if(eff==11){
             const int smem=2*stage_bytes+ep_smem+16384;
             constexpr unsigned flag=(Width==48)?16u:32u;
@@ -441,25 +645,268 @@ public:
     template<int Width>void wide_l2b(Byte* a_ring,const Byte* b_panel,int k,int panel_n,int grid_sms,
                               const L2bArgs& la,int first_col,int full_fold_cols,
                               const pearl_ticket::Job& job,pearl_ticket::Hit* hits,pearl_ticket::Count* target,size_t capacity){
+        if constexpr (Width == 112) {
+            if(grid_!=1||panel_n%224||first_col%112||(la.gm_step*la.gn)%grid_sms||la.ring_slots!=1)
+                throw std::invalid_argument("invalid fused L2-B 256x224 grid geometry");
+            if(!analytic_fast::lds128_mode_enabled())
+                throw std::invalid_argument("fused L2-B 256x224 requires PEARL_SMEM_LOAD=lds128");
+            const int eff=resolve_wide_kernel(wide_kernel_setting(),k);
+            const bool use_ea=(la.ea_table != nullptr);
+            const bool want_s3=(eff==43 || eff==45);
+            auto launch_w8=[&](auto fn, int stages_w8, std::uint64_t bit){
+                const int smem=stages_w8*(256+224)*bk;
+                if(!(lds128_configured_&bit)){
+                    check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure l2b w8 256x224");
+                    lds128_configured_|=bit;
+                }
+                if(la.tiles_per_sm > 32) throw std::invalid_argument("fused L2-B 256x224 supports at most 32 tiles/SM");
+                const int strip_trows=la.gm_step*16;
+                const int panel_tcols=la.gn*2;
+                const int strip_tickets=strip_trows*panel_tcols;
+                const int hash_grid=std::min(grid_sms*4,(strip_tickets+127)/128);
+                const size_t strip_fold_words=size_t(strip_tickets)*16u;
+                Word* fold_buf=la.sync_buf;
+                struct W8HashStream {
+                    cudaStream_t st = nullptr;
+                    cudaEvent_t ev_gemm[2]{};
+                    cudaEvent_t ev_hash[2]{};
+                    int dev = -1;
+                    void ensure() {
+                        int cur = 0; cudaGetDevice(&cur);
+                        if (st && dev == cur) return;
+                        if (st) {
+                            cudaStreamDestroy(st);
+                            cudaEventDestroy(ev_gemm[0]); cudaEventDestroy(ev_gemm[1]);
+                            cudaEventDestroy(ev_hash[0]); cudaEventDestroy(ev_hash[1]);
+                        }
+                        cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+                        for (int i = 0; i < 2; ++i) {
+                            cudaEventCreateWithFlags(&ev_gemm[i], cudaEventDisableTiming);
+                            cudaEventCreateWithFlags(&ev_hash[i], cudaEventDisableTiming);
+                        }
+                        dev = cur;
+                    }
+                    ~W8HashStream() {
+                        if (st) {
+                            cudaStreamDestroy(st);
+                            cudaEventDestroy(ev_gemm[0]); cudaEventDestroy(ev_gemm[1]);
+                            cudaEventDestroy(ev_hash[0]); cudaEventDestroy(ev_hash[1]);
+                        }
+                    }
+                };
+                static W8HashStream s_w8_hs;
+                s_w8_hs.ensure();
+                for(int ps=0;ps<la.num_strips;++ps){
+                    const int slot=ps&1;
+                    Word* dst_fold=fold_buf+size_t(slot)*strip_fold_words;
+                    const int swz_packed=(la.swz&15)|((ps&1)<<4);
+                    const int ftr_strip=(la.first_row>>4)+ps*strip_trows;
+                    if(use_ea) prep_a_strip_w8_lds128<true><<<grid_sms*4,256>>>(la,ps,k);
+                    else       prep_a_strip_w8_lds128<false><<<grid_sms*4,256>>>(la,ps,k);
+                    if(ps>=2) cudaStreamWaitEvent(nullptr,s_w8_hs.ev_hash[slot],0);
+                    fn<<<grid_sms,256,smem>>>(
+                        la.a_ring,b_panel,dst_fold,la.tiles_per_sm,la.gm_step,la.gn,swz_packed);
+                    cudaEventRecord(s_w8_hs.ev_gemm[slot],nullptr);
+                    cudaStreamWaitEvent(s_w8_hs.st,s_w8_hs.ev_gemm[slot],0);
+                    hash_16x112_strip<<<hash_grid,128,0,s_w8_hs.st>>>(
+                        dst_fold,strip_trows,panel_tcols,ftr_strip,first_col/112,full_fold_cols,job,hits,target,capacity);
+                    cudaEventRecord(s_w8_hs.ev_hash[slot],s_w8_hs.st);
+                }
+                if(la.num_strips>0){
+                    cudaStreamWaitEvent(nullptr,s_w8_hs.ev_hash[(la.num_strips-1)&1],0);
+                }
+            };
+            if(k==2048){
+                launch_w8(scan_wide_l2b_w8_224<2,32>, 2, 1ull<<40);
+            }else if(k==3840){
+                if(want_s3) launch_w8(scan_wide_l2b_w8_224<3,60>, 3, 1ull<<41);
+                else        launch_w8(scan_wide_l2b_w8_224<2,60>, 2, 1ull<<42);
+            }else if(k==3072){
+                if(want_s3) launch_w8(scan_wide_l2b_w8_224<3,48>, 3, 1ull<<43);
+                else        launch_w8(scan_wide_l2b_w8_224<2,48>, 2, 1ull<<44);
+            }else{
+                throw std::invalid_argument("fused L2-B 256x224 supports K=2048, 3072, or 3840");
+            }
+            check_cuda(cudaGetLastError(),"launch l2b w8 256x224");
+            ++calls_;++paired_k32_calls_;paired_k32_group_=2;
+            return;
+        }
         const int ring_rows=la.ring_slots*la.gm_step*tile_m;
         if(grid_!=1||panel_n%tile_n||first_col%Width||(la.gm_step*la.gn)%grid_sms||la.ring_slots<2||la.ring_slots>4)
             throw std::invalid_argument("invalid fused L2-B grid geometry");
+        const int eff=resolve_wide_kernel(wide_kernel_setting(),k);
+        if(eff!=43 && eff!=45 && eff!=11 && eff!=12 && eff!=13 && eff!=14) throw std::invalid_argument("fused L2-B requires s3-zb(-bo), s2, or s2-zb(-snk/-bo) kernel");
+        constexpr int ep_smem=(Width==48)?8192:4096;
+        const int n_tiles=la.num_strips*((la.gm_step*la.gn)/grid_sms);
+        if(analytic_fast::lds128_mode_enabled()){
+            if constexpr (Width != 96) throw std::invalid_argument("fused L2-B lds128 requires w=96");
+            else {
+                const int hint=analytic_fast::tma_hint_setting();
+                const bool use_ea=(la.ea_table != nullptr);
+                const bool use_2d=analytic_fast::tma_2d_enabled();
+                if(use_2d){
+                    static const Driver api;
+                    int box_w=128,y_shift=0;
+                    if(const char* bw=std::getenv("PEARL_TMA_2D_BOXW"); bw&&*bw){
+                        if(!std::strcmp(bw,"256")){box_w=256;y_shift=1;}
+                        else if(!std::strcmp(bw,"1024")){box_w=1024;y_shift=3;}
+                        else if(std::strcmp(bw,"128"))throw std::invalid_argument("PEARL_TMA_2D_BOXW must be 128, 256, or 1024");
+                    }
+                    const int hint_packed=(hint&0xf)|(y_shift<<4);
+                    left_f128_.bind_frag128(api,a_ring,la.ring_slots*la.gm_step,k/bk,128,box_w);
+                    right_f128_.bind_frag128(api,b_panel,la.gn,k/bk,96,box_w);
+                    if(eff==43 || eff==45){
+                        const int smem=3*stage_bytes+ep_smem+8192;
+                        auto launch3_2d=[&](auto fn,std::uint64_t bit){
+                            if(!(lds128_configured_&bit)){
+                                check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure l2b s3-zb lds128 2d");
+                                lds128_configured_|=bit;
+                            }
+                            fn<<<grid_sms,384,smem>>>(
+                                left_f128_.map,right_f128_.map,k,full_fold_cols,first_col/Width,job,hits,target,capacity,n_tiles,la,hint_packed);
+                        };
+                        if(use_ea){
+                            if(eff==45) launch3_2d(scan_wide_l2b_s3_zb_lds128_2d<96,true,2>,  1ull<<24);
+                            else        launch3_2d(scan_wide_l2b_s3_zb_lds128_2d<96,true,0>,  1ull<<25);
+                        }else{
+                            if(eff==45) launch3_2d(scan_wide_l2b_s3_zb_lds128_2d<96,false,2>, 1ull<<26);
+                            else        launch3_2d(scan_wide_l2b_s3_zb_lds128_2d<96,false,0>, 1ull<<27);
+                        }
+                        check_cuda(cudaGetLastError(),"launch l2b s3-zb lds128 2d");
+                    }else{
+                        const int smem=2*stage_bytes+ep_smem+16384;
+                        auto launch2_2d=[&](auto fn,std::uint64_t bit){
+                            if(!(lds128_configured_&bit)){
+                                check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure l2b s2-zb lds128 2d");
+                                lds128_configured_|=bit;
+                            }
+                            fn<<<grid_sms,384,smem>>>(
+                                left_f128_.map,right_f128_.map,k,full_fold_cols,first_col/Width,job,hits,target,capacity,n_tiles,la,hint_packed);
+                        };
+                        if(use_ea){
+                            if(eff==14) launch2_2d(scan_wide_l2b_s2_zb_lds128_2d<96,true,2>,  1ull<<28);
+                            else        launch2_2d(scan_wide_l2b_s2_zb_lds128_2d<96,true,0>,  1ull<<29);
+                        }else{
+                            if(eff==14) launch2_2d(scan_wide_l2b_s2_zb_lds128_2d<96,false,2>, 1ull<<30);
+                            else        launch2_2d(scan_wide_l2b_s2_zb_lds128_2d<96,false,0>, 1ull<<31);
+                        }
+                        check_cuda(cudaGetLastError(),"launch l2b s2-zb lds128 2d");
+                    }
+                }else if(eff==43 || eff==45){
+                    const int smem=3*stage_bytes+ep_smem+8192;
+                    auto launch3=[&](auto fn,std::uint64_t bit){
+                        if(!(lds128_configured_&bit)){
+                            check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure l2b s3-zb lds128");
+                            lds128_configured_|=bit;
+                        }
+                        fn<<<grid_sms,384,smem>>>(
+                            b_panel,k,full_fold_cols,first_col/Width,job,hits,target,capacity,n_tiles,la,hint);
+                    };
+                    if(use_ea){
+                        if(eff==45) launch3(scan_wide_l2b_s3_zb_lds128<96,true,2>,  4096ull);
+                        else        launch3(scan_wide_l2b_s3_zb_lds128<96,true,0>,  8192ull);
+                    }else{
+                        if(eff==45) launch3(scan_wide_l2b_s3_zb_lds128<96,false,2>, 1ull<<32);
+                        else        launch3(scan_wide_l2b_s3_zb_lds128<96,false,0>, 1ull<<33);
+                    }
+                    check_cuda(cudaGetLastError(),"launch l2b s3-zb lds128");
+                }else{
+                    const int smem=2*stage_bytes+ep_smem+16384;
+                    auto launch2=[&](auto fn,std::uint64_t bit){
+                        if(!(lds128_configured_&bit)){
+                            check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure l2b s2-zb lds128");
+                            lds128_configured_|=bit;
+                        }
+                        fn<<<grid_sms,384,smem>>>(
+                            b_panel,k,full_fold_cols,first_col/Width,job,hits,target,capacity,n_tiles,la,hint);
+                    };
+                    if(use_ea){
+                        if(eff==14) launch2(scan_wide_l2b_s2_zb_lds128<96,true,2>,  16384ull);
+                        else        launch2(scan_wide_l2b_s2_zb_lds128<96,true,0>,  32768ull);
+                    }else{
+                        if(eff==14) launch2(scan_wide_l2b_s2_zb_lds128<96,false,2>, 1ull<<34);
+                        else        launch2(scan_wide_l2b_s2_zb_lds128<96,false,0>, 1ull<<35);
+                    }
+                    check_cuda(cudaGetLastError(),"launch l2b s2-zb lds128");
+                }
+                ++calls_;++paired_k32_calls_;paired_k32_group_=2;
+                return;
+            }
+        }
         static const Driver api;
         left_.bind(api,a_ring,ring_rows,k,tile_m,128);
         right_.bind(api,b_panel,panel_n,k,tile_n,256);
-        const int eff=resolve_wide_kernel(wide_kernel_setting(),k);
-        if(eff!=43) throw std::invalid_argument("fused L2-B requires s3-zb kernel (K >= 384 and K % 192 == 0)");
-        constexpr int ep_smem=(Width==48)?8192:4096;
+        const char* cs=std::getenv("PEARL_L2B_COAL");
+        const bool coal=(cs && (!std::strcmp(cs,"1") || !std::strcmp(cs,"on") || !std::strcmp(cs,"true")));
+        if (eff == 12 || eff == 13 || eff == 14) {
+            if constexpr (Width != 96) throw std::invalid_argument("fused L2-B s2-zb requires w=96");
+            else {
+                const int smem=2*stage_bytes+ep_smem+8192;
+                auto launch2z=[&](auto fn,unsigned bit){
+                    if(!(l2b_configured_&bit)){
+                        check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure l2b s2-zb");
+                        l2b_configured_|=bit;
+                    }
+                    fn<<<grid_sms,384,smem>>>(
+                        left_.map,right_.map,k,full_fold_cols,first_col/Width,job,hits,target,capacity,n_tiles,la);
+                };
+                if (la.ea_table == nullptr) throw std::invalid_argument("fused L2-B s2-zb requires PEARL_L2B_CACHE_EA=1");
+                if (eff == 12) {
+                    if (coal) launch2z(scan_wide_l2b_s2_zb<96,true,true,0>,  64u);
+                    else      launch2z(scan_wide_l2b_s2_zb<96,true,false,0>, 128u);
+                } else if (eff == 13) {
+                    if (coal) launch2z(scan_wide_l2b_s2_zb<96,true,true,1>,  256u);
+                    else      launch2z(scan_wide_l2b_s2_zb<96,true,false,1>, 512u);
+                } else {
+                    if (coal) launch2z(scan_wide_l2b_s2_zb<96,true,true,2>,  1024u);
+                    else      launch2z(scan_wide_l2b_s2_zb<96,true,false,2>, 2048u);
+                }
+                check_cuda(cudaGetLastError(),"launch l2b s2-zb");
+                ++calls_;++paired_k32_calls_;paired_k32_group_=2;
+                return;
+            }
+        }
+        if (eff == 11) {
+            if constexpr (Width != 96) throw std::invalid_argument("fused L2-B s2 requires w=96");
+            else {
+                const int smem=2*stage_bytes+ep_smem+16384;
+                auto launch2=[&](auto fn,unsigned bit){
+                    if(!(l2b_configured_&bit)){
+                        check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure l2b s2");
+                        l2b_configured_|=bit;
+                    }
+                    fn<<<grid_sms,384,smem>>>(
+                        left_.map,right_.map,k,full_fold_cols,first_col/Width,job,hits,target,capacity,n_tiles,la);
+                };
+                if (la.ea_table != nullptr) {
+                    if (coal) launch2(scan_wide_l2b_s2<96,true,true>, 16u);
+                    else      launch2(scan_wide_l2b_s2<96,true,false>, 32u);
+                } else {
+                    throw std::invalid_argument("fused L2-B s2 requires PEARL_L2B_CACHE_EA=1");
+                }
+                check_cuda(cudaGetLastError(),"launch l2b s2");
+                ++calls_;++paired_k32_calls_;paired_k32_group_=2;
+                return;
+            }
+        }
         constexpr int tr_1k=(Width==96)?8192:0;
         const int smem=3*stage_bytes+ep_smem+tr_1k;
-        const int n_tiles=la.num_strips*((la.gm_step*la.gn)/grid_sms);
-        constexpr unsigned flag=(Width==48)?1u:2u;
-        if(!(l2b_configured_&flag)){
-            check_cuda(cudaFuncSetAttribute(scan_wide_l2b_s3_zb<Width>,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure l2b s3-zb");
-            l2b_configured_|=flag;
+        auto launch=[&](auto fn,unsigned bit){
+            if(!(l2b_configured_&bit)){
+                check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure l2b s3-zb");
+                l2b_configured_|=bit;
+            }
+            fn<<<grid_sms,384,smem>>>(
+                left_.map,right_.map,k,full_fold_cols,first_col/Width,job,hits,target,capacity,n_tiles,la);
+        };
+        if constexpr (Width == 48) {
+            launch(scan_wide_l2b_s3_zb<48,false,false>, 1u);
+        } else if (la.ea_table != nullptr) {
+            if (coal) launch(scan_wide_l2b_s3_zb<96,true,true>, 8u);
+            else      launch(scan_wide_l2b_s3_zb<96,true,false>, 4u);
+        } else {
+            launch(scan_wide_l2b_s3_zb<96,false,false>, 2u);
         }
-        scan_wide_l2b_s3_zb<Width><<<grid_sms,384,smem>>>(
-            left_.map,right_.map,k,full_fold_cols,first_col/Width,job,hits,target,capacity,n_tiles,la);
         check_cuda(cudaGetLastError(),"launch l2b s3-zb");
         ++calls_;++paired_k32_calls_;paired_k32_group_=2;
     }

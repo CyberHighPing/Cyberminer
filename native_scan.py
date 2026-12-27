@@ -145,7 +145,20 @@ class Plan:
         if version!=4 or tuple(pdims)!=fields[1:6]:raise ValueError("geometry disagrees with sparse tag context")
         at=offset+TAG_PARAMS.size; header=prefix[at:at+76];depth=prefix[at+76];chain=prefix[at+77:]
         if not 1<=depth<=4 or len(chain)!=108*depth:raise ValueError("incorrect ancestor window")
-        plan=cls(tuple(pdims),fields[6],header,tuple(chain[i:i+108] for i in range(0,len(chain),108)))
+        nbits=struct.unpack_from("<I",header,72)[0]
+        encoded_bound=int.from_bytes(fields[9],"little")
+        default_bound=difficulty_bound(nbits,pdims[3],pdims[4],pdims[2])
+        share_target=None
+        if encoded_bound!=default_bound:
+            scale=min((1<<32)-1,pdims[3]*pdims[4]*pdims[2])
+            if encoded_bound==(1<<256)-1:
+                share_target=((1<<256)-1+scale-1)//scale
+            elif scale>0 and encoded_bound%scale==0 and 0<encoded_bound//scale<(1<<256):
+                share_target=encoded_bound//scale
+            else:
+                raise ValueError("control bound is inconsistent with header nBits and share_target scaling")
+        plan=cls(tuple(pdims),fields[6],header,tuple(chain[i:i+108] for i in range(0,len(chain),108)),
+                 share_target=share_target)
         if plan.encode()!=encoded:raise ValueError("control keys, parameters, bound or context are inconsistent")
         return plan
 
@@ -240,12 +253,15 @@ def check_native_report(report, plan, args, hits):
                 gm_step = report.get("l2b_gm_step")
                 ring_slots = report.get("l2b_ring_slots")
                 launches = report.get("physical_matrix_kernel_launches")
+                tile_n = 224 if w == 112 else 192
+                max_gm = 24 if w == 112 else 8
+                min_rs = 1 if w == 112 else 2
                 if (report.get("resident_operand") != "B-L2-fused"
                         or report.get("computed_output_cells") != m * n
-                        or type(panel_n) is not int or panel_n < 192 or panel_n % 192 or n % panel_n
+                        or type(panel_n) is not int or panel_n < tile_n or panel_n % tile_n or n % panel_n
                         or type(panels) is not int or panels != n // panel_n
-                        or type(gm_step) is not int or not 1 <= gm_step <= 8
-                        or type(ring_slots) is not int or not 2 <= ring_slots <= 4
+                        or type(gm_step) is not int or not 1 <= gm_step <= max_gm
+                        or type(ring_slots) is not int or not min_rs <= ring_slots <= 4
                         or type(launches) is not int or launches < panels
                         or report.get("requested_native_fold") != "paired"
                         or report.get("actual_native_fold") != "paired"):
@@ -335,7 +351,9 @@ def scan_plan(plan, args, stage, worker=None, *, cancel_file=None, on_hit=None):
     control.write_bytes(plan.encode())
     flags = ["--native-job", str(control), "--m", str(m), "--n", str(n), "--k", str(k),
              "--tile", f"{h}x{w}", "--variant", variant, "--roots-out", str(roots_file),
-             "--out", str(hits_file), "--hit-capacity", str(getattr(args,"hit_capacity",256))]
+             "--out", str(hits_file), "--hit-capacity", str(getattr(args,"hit_capacity",4096))]
+    if getattr(args, "device", None) is not None:
+        flags.extend(("--device", str(args.device)))
     if streaming:
         cols = preset_cols(plan.dims, getattr(args, "preset", None)) if getattr(args, "fast_profile", False) else STREAM_COLS
         flags.extend(("--stream-b","--rows-per-pass",str(STREAM_ROWS),"--cols-per-pass",str(cols),"--defer-filter"))
@@ -388,8 +406,12 @@ def scan_plan(plan, args, stage, worker=None, *, cancel_file=None, on_hit=None):
                                         text=True, env=scanner_environment(args))
                 report = None
                 try:
-                    for raw_line in proc.stdout:
-                        if len(raw_line) > 65536:
+                    assert proc.stdout is not None
+                    while True:
+                        raw_line = proc.stdout.readline(65537)
+                        if not raw_line:
+                            break
+                        if len(raw_line) > 65536 or not raw_line.endswith("\n"):
                             raise ValueError("scanner stream line exceeds limit")
                         msg = json.loads(raw_line)
                         if not isinstance(msg, dict):
@@ -404,6 +426,12 @@ def scan_plan(plan, args, stage, worker=None, *, cancel_file=None, on_hit=None):
                     proc.kill()
                     proc.wait()
                     raise
+                finally:
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
                 if rc != 0 or report is None:
                     raise subprocess.CalledProcessError(rc, [str(args.scanner.resolve()), *flags])
         else:

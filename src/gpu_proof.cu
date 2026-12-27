@@ -216,23 +216,31 @@ static void publish(const fs::path& out, const Bytes& data) {
 int main(int argc,char** argv) {
     try {
         if (argc==2 && std::string(argv[1])=="--help") {
-            std::cout<<"pearl-fp8-open --control control.bin --roots roots.bin --tile-index I --out new.plain.bin\n";
+            std::cout<<"pearl-fp8-open --control control.bin --roots roots.bin --tile-index I --out new.plain.bin [--device D]\n";
             return 0;
         }
         fs::path control,roots,out;
         Size index=std::numeric_limits<Size>::max();
-        require(argc==9,"supply --control, --roots, --tile-index and --out");
+        int device=0;
+        bool has_device=false;
+        require(argc==9 || argc==11,"supply --control, --roots, --tile-index, --out (and optional --device)");
         for (int i=1;i<argc;i+=2) {
             const std::string flag=argv[i],value=argv[i+1];
             if (flag=="--control" && control.empty()) control=value;
             else if (flag=="--roots" && roots.empty()) roots=value;
             else if (flag=="--out" && out.empty()) out=value;
+            else if (flag=="--device" && !has_device) {
+                auto p=std::from_chars(value.data(),value.data()+value.size(),device);
+                require(p.ec==std::errc() && p.ptr==value.data()+value.size() && device>=0 && device<=256,"invalid device index");
+                has_device=true;
+            }
             else if (flag=="--tile-index" && index==std::numeric_limits<Size>::max()) {
                 auto p=std::from_chars(value.data(),value.data()+value.size(),index);
                 require(p.ec==std::errc() && p.ptr==value.data()+value.size(),"invalid tile index");
             } else throw std::runtime_error("duplicate or unknown argument");
         }
-        require(!out.empty() && !fs::exists(out),"a new output file is required");
+        require(!control.empty() && !roots.empty() && !out.empty() && index!=std::numeric_limits<Size>::max(),"missing required argument");
+        require(!fs::exists(out),"a new output file is required");
         Control cfg(control);
         const Size cols=cfg.n/cfg.w, tiles=Size(cfg.m/cfg.h)*cols;
         require(index<tiles,"tile index out of bounds");
@@ -243,9 +251,9 @@ int main(int argc,char** argv) {
         pearl_device::PowerWatch board_guard;
         if(from_cut)cuts=checkpoint_open::load(roots.string()+".cut",cfg,receipt);
         else {
-            cudaDeviceProp dev{}; gpu(cudaSetDevice(0)); gpu(pearl_jobgen::sync_ablation_mode()); gpu(cudaGetDeviceProperties(&dev,0));
+            cudaDeviceProp dev{}; gpu(cudaSetDevice(device)); gpu(pearl_jobgen::sync_ablation_mode()); gpu(cudaGetDeviceProperties(&dev,device));
             require(pearl_device::supported(dev), std::string(pearl_device::select_message));
-            board_guard.start(*pearl_device::profile_for(dev.name), 0);
+            board_guard.start(*pearl_device::profile_for(dev.name), device);
         }
         auto make_operand=[&](pearl_jobgen::Side side,Size start,const Digest& root) {
             return from_cut?checkpoint_open::operand(cfg,side,start,root,cuts):open_operand(cfg,side,start,root);

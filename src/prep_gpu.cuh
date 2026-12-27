@@ -1,6 +1,9 @@
 #pragma once
 #include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace pearl_prep {
 struct Row {
@@ -9,6 +12,55 @@ struct Row {
     uint16_t reserved;
 };
 static_assert(sizeof(Row) == 12, "row diagnostic wire layout");
+
+inline float bf_host(unsigned code) {
+    const uint32_t bits = code << 16;
+    float f = 0.f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+inline uint32_t f32_bits_host(float x) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return bits;
+}
+inline float bf_round_host(float x) {
+    const uint32_t v = f32_bits_host(x);
+    return bf_host((v + 0x7fffu + ((v >> 16) & 1u)) >> 16);
+}
+inline uint8_t e4m3_host(float x) {
+    const uint32_t bits = f32_bits_host(x), mag = bits & 0x7fffffffu;
+    uint32_t code;
+    if (mag < 0x3c800000u) {
+        float mf = 0.f;
+        std::memcpy(&mf, &mag, sizeof(mf));
+        code = f32_bits_host(mf + 16384.f) - 0x46800000u;
+    } else {
+        const uint32_t rounded = mag + 0x7ffffu + ((mag >> 20) & 1u);
+        code = std::min<uint32_t>(126u, (rounded >> 20) - 960u);
+    }
+    return uint8_t(code | ((bits >> 24) & 128u));
+}
+inline Row row_coefficients_host(unsigned sum, unsigned peak, int k, bool& valid) {
+    const double root = std::sqrt(double(sum) / double(k));
+    unsigned lo = f32_bits_host(float(root)) >> 16;
+    const double low = double(bf_host(lo));
+    if (low * low * k > double(sum)) --lo;
+    const double mid = (double(bf_host(lo)) + double(bf_host(lo + 1))) * 0.5;
+    const double mid_sq = mid * mid * k;
+    lo += (sum > mid_sq || (sum == mid_sq && (lo & 1u)));
+    const float rms = std::max(bf_host((lo + 2u) & 0xfffcu), 0x1p-32f);
+    const float maximum = std::max(float(peak), 0x1p-32f);
+    const float weighted = float(double(bf_host(0x4035)) * rms + maximum);
+    const float alpha = bf_round_host(448.f / bf_round_host(weighted));
+    const float scaled = alpha * rms;
+    const float beta = bf_round_host(bf_round_host(scaled) * bf_host(0x3835));
+    if (scaled < 4.f) { valid = false; return {}; }
+    valid = true;
+    const unsigned exponent = (f32_bits_host(scaled) >> 23) & 255u;
+    const uint8_t strip = uint8_t(((exponent - 129u) << 3) & 120u);
+    return {alpha, beta, strip, e4m3_host(scaled * (scaled < 8.f ? 0.1f : 0.08f)), 0};
+}
 
 __device__ __forceinline__ float bf(unsigned code) { return __uint_as_float(code << 16); }
 __device__ __forceinline__ float bf_round(float x) {

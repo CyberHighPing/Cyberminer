@@ -364,14 +364,17 @@ def _checked_proof_limit(plan: Plan, tile: int) -> int:
     return min(MAX_PROOF_BYTES, head + body)
 
 
-def open_tile_proof(program: Path, directory: Path, tile: int, out: Path, limit: int, *, env=None) -> tuple[bytes, str]:
+def open_tile_proof(program: Path, directory: Path, tile: int, out: Path, limit: int, *, env=None,
+                    timeout: float = 60.0, device: int | None = None) -> tuple[bytes, str]:
     """Invoke pearl-fp8-open and verify its byte-count and SHA-256 receipt (stdlib-only)."""
     if out.exists():
         raise FileExistsError(out)
     cmd = [str(program.resolve()), "--control", str((directory / "control.bin").resolve()),
            "--roots", str((directory / "roots.bin").resolve()),
            "--tile-index", str(tile), "--out", str(out.resolve())]
-    reply = subprocess.run(cmd, check=True, text=True, capture_output=True, env=env).stdout
+    if device is not None:
+        cmd.extend(["--device", str(device)])
+    reply = subprocess.run(cmd, check=True, text=True, capture_output=True, env=env, timeout=timeout).stdout
     if len(reply) > 65536:
         raise ValueError("oversized prover acknowledgement")
     receipt = json.loads(reply)
@@ -467,6 +470,7 @@ class StratumClient:
         self._next_id = 0
         self._pending: dict[int, queue.Queue] = {}
         self._latest_job: PoolJob | None = None
+        self._pending_target: int | None = None
         self._tip_callback = None
 
     def set_tip_callback(self, callback) -> None:
@@ -475,15 +479,21 @@ class StratumClient:
 
     def connect(self) -> None:
         self.close()
-        self._stop.clear()
-        self._job_ready.clear()
-        self._closed_err = None
+        stop_ev = threading.Event()
+        with self._lock:
+            self._stop = stop_ev
+            self._job_ready.clear()
+            self._closed_err = None
+            self._latest_job = None
+            self._pending_target = None
         sock, leftover = self._connector(
             self.host, self.port, use_tls=self.use_tls, proxy_url=self.proxy_url, timeout=self.timeout
         )
         sock.settimeout(1.0)
         self._sock = sock
-        self._reader = threading.Thread(target=self._read_loop, args=(leftover,), name="stratum-reader", daemon=True)
+        self._reader = threading.Thread(
+            target=self._read_loop, args=(leftover, sock, stop_ev), name="stratum-reader", daemon=True
+        )
         self._reader.start()
         params = {"wallet": self.wallet, "pass": self.password, "agent": self.agent}
         if self.worker:
@@ -495,9 +505,17 @@ class StratumClient:
         if not self._job_ready.wait(timeout=self.timeout):
             self.close()
             raise TimeoutError("timed out waiting for initial mining.notify")
-
-    def _fail_pending(self, exc: Exception) -> None:
         with self._lock:
+            err = self._closed_err
+            has_job = self._latest_job is not None
+        if err is not None or not has_job:
+            self.close()
+            raise ConnectionError("Stratum connection lost before initial mining.notify") from err
+
+    def _fail_pending(self, exc: Exception, stop_ev: threading.Event | None = None) -> None:
+        with self._lock:
+            if stop_ev is not None and stop_ev is not self._stop:
+                return
             self._closed_err = exc
             waiters = list(self._pending.values())
             self._pending.clear()
@@ -526,6 +544,12 @@ class StratumClient:
             job = PoolJob.from_notify(msg.get("params"))
             cb = None
             with self._lock:
+                if self._pending_target is not None:
+                    job = PoolJob(
+                        job.job_id, job.height, job.header, job.ancestors,
+                        self._pending_target, job.share_bits, job.difficulty,
+                    )
+                    self._pending_target = None
                 prev = self._latest_job
                 self._latest_job = job
                 if prev is not None and not job.same_tip(prev):
@@ -552,6 +576,8 @@ class StratumClient:
                                 cur.job_id, cur.height, cur.header, cur.ancestors,
                                 new_target, cur.share_bits, cur.difficulty,
                             )
+                        else:
+                            self._pending_target = new_target
             return
         rid = msg.get("id")
         if type(rid) is int:
@@ -560,11 +586,10 @@ class StratumClient:
             if waiter is not None:
                 waiter.put(msg)
 
-    def _read_loop(self, initial: bytes) -> None:
+    def _read_loop(self, initial: bytes, sock: socket.socket | None, stop_ev: threading.Event) -> None:
         buf = bytearray(initial)
-        sock = self._sock
         try:
-            while not self._stop.is_set():
+            while not stop_ev.is_set():
                 while True:
                     nl = buf.find(b"\n")
                     if nl < 0:
@@ -586,8 +611,8 @@ class StratumClient:
                     raise ConnectionError("Stratum connection closed by pool")
                 buf.extend(chunk)
         except Exception as exc:
-            if not self._stop.is_set():
-                self._fail_pending(exc)
+            if not stop_ev.is_set():
+                self._fail_pending(exc, stop_ev=stop_ev)
 
     def call(self, method: str, params: dict, *, timeout: float | None = None) -> dict:
         sock = self._sock
@@ -706,8 +731,12 @@ def scan_and_submit_once(args, client: StratumClient, job: PoolJob, attempt: int
             return "continue"
         proof_out = stage / f"tile-{tile}.plain.bin"
         try:
-            raw, sha = open_fn(Path(args.gpu_prover), stage, tile, proof_out,
-                               proof_limit, env=prover_env)
+            if open_fn is open_tile_proof:
+                raw, sha = open_fn(Path(args.gpu_prover), stage, tile, proof_out,
+                                   proof_limit, env=prover_env, device=getattr(args, "device", None))
+            else:
+                raw, sha = open_fn(Path(args.gpu_prover), stage, tile, proof_out,
+                                   proof_limit, env=prover_env)
         finally:
             try:
                 proof_out.unlink()
@@ -761,11 +790,14 @@ def scan_and_submit_once(args, client: StratumClient, job: PoolJob, attempt: int
             hit_queue: queue.Queue = queue.Queue()
             submit_error: list[BaseException] = []
             cancel_lock = threading.Lock()
+            cancel_closed = False
 
             def trigger_cancel(is_tip: bool = False) -> None:
                 if is_tip:
                     tip_changed.set()
                 with cancel_lock:
+                    if cancel_closed:
+                        return
                     try:
                         with open(cancel_path, "ab"):
                             pass
@@ -826,11 +858,18 @@ def scan_and_submit_once(args, client: StratumClient, job: PoolJob, attempt: int
                     roots, count, report = scan_fn(
                         plan, args, stage, worker, cancel_file=cancel_path, on_hit=on_stream_hit
                     )
+            except BaseException:
+                stop_submit.set()
+                trigger_cancel(is_tip=False)
+                raise
             finally:
                 if set_cb is not None:
                     set_cb(None)
+                with cancel_lock:
+                    cancel_closed = True
                 hit_queue.put(None)
-                submitter.join()
+                while submitter.is_alive():
+                    submitter.join(timeout=0.2)
 
             t1 = time.perf_counter()
             aborted = bool(report.get("aborted", False))
@@ -899,7 +938,7 @@ def scan_and_submit_once(args, client: StratumClient, job: PoolJob, attempt: int
 
 
 def run_pool(args, client: StratumClient, worker, *, pm=None, sleep_fn=time.sleep,
-             scan_submit_fn=scan_and_submit_once) -> int:
+             scan_submit_fn=scan_and_submit_once, worker_factory=None) -> int:
     attempt = 0
     total_accepted = 0
     total_rejected = 0
@@ -910,6 +949,17 @@ def run_pool(args, client: StratumClient, worker, *, pm=None, sleep_fn=time.slee
     display = getattr(args, "rate_display", None)
     max_attempts = getattr(args, "attempts", 0)
     max_shares = getattr(args, "max_shares", 0)
+    owned_worker = None
+    cur_worker = worker
+
+    def ensure_worker():
+        nonlocal cur_worker, owned_worker
+        if cur_worker is not None and getattr(cur_worker, "closed", False) and worker_factory is not None:
+            if owned_worker is not None:
+                owned_worker.close(graceful=False)
+            owned_worker = worker_factory()
+            cur_worker = owned_worker
+        return cur_worker
 
     try:
         while (max_attempts == 0 or attempt < max_attempts) and (max_shares == 0 or total_accepted < max_shares):
@@ -938,10 +988,10 @@ def run_pool(args, client: StratumClient, worker, *, pm=None, sleep_fn=time.slee
                 if max_shares:
                     args.max_shares = remaining_shares
                 try:
-                    result = scan_submit_fn(args, client, job, attempt, worker, seen_shares=seen_shares, pm=pm)
+                    result = scan_submit_fn(args, client, job, attempt, ensure_worker(), seen_shares=seen_shares, pm=pm)
                 finally:
                     args.max_shares = prev_cap
-            except (ConnectionError, TimeoutError, OSError):
+            except (ConnectionError, TimeoutError, OSError, StratumError):
                 client.close()
                 connected = False
                 if max_attempts and attempt >= max_attempts:
@@ -960,6 +1010,8 @@ def run_pool(args, client: StratumClient, worker, *, pm=None, sleep_fn=time.slee
         return 0 if (max_shares == 0 or total_accepted >= max_shares) else 2
     finally:
         client.close()
+        if owned_worker is not None:
+            owned_worker.close(graceful=False)
 
 
 def connect(args) -> int:
@@ -977,8 +1029,13 @@ def connect(args) -> int:
         proxy_url=getattr(args, "proxy", None),
         timeout=getattr(args, "rpc_timeout", DEFAULT_RPC_TIMEOUT),
     )
+    from cuda_worker import CudaWorker
+    def make_worker():
+        return CudaWorker(args.scanner, request_timeout=getattr(args, "worker_timeout", None),
+                          env=scanner_environment(args))
     with scanner_session(args) as worker:
-        return run_pool(args, client, worker, pm=pm)
+        return run_pool(args, client, worker, pm=pm,
+                        worker_factory=(make_worker if getattr(args, "persistent", False) else None))
 
 
 def main(argv=None) -> int:

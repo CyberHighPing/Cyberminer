@@ -13,8 +13,8 @@ LIBRARY = "build/fast_prepare.native.so"
 MEMBERS = sorted(PROGRAMS | {
     LIBRARY, "LICENSE", "README.md", "BENCHMARKS.md", "benchmarks.json", "THIRD_PARTY.md", "requirements.txt",
     "licenses/CUTLASS.txt", "licenses/NVIDIA-CUDA.txt", "licenses/Pearl.txt",
-    "cuda_worker.py", "fast_prepare.py", "fp8miner.py", "gateway_miner.py", "hashrate.py",
-    "gpu_proof.py", "host_math.py", "host_miner.py", "lottery.py",
+    "cuda_worker.py", "fast_prepare.py", "fp8miner.py", "gateway_miner.py", "gpu_proof.py",
+    "gpu_telemetry.py", "hashrate.py", "host_math.py", "host_miner.py", "lottery.py",
     "native_job.py", "native_scan.py", "oc_ctrl.py", "sparse_tickets.py", "stratum_miner.py",
 })
 

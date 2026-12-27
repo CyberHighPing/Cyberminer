@@ -173,8 +173,12 @@ public:
     template<int L,int W,bool Finite=false> void run(const Byte* a,const Byte* b,Word* output,int k,int m,int width,int ld,cudaStream_t stream){
         if(!a||!b||!output||!pearl_geometry::supported_scan_depth(k))throw std::invalid_argument("unsupported fused stream input");
         static const Driver api;
-        if(!k_){
+        static bool configured = false;
+        if(!configured){
             check_cuda(cudaFuncSetAttribute(scan_window<block_rows,block_cols,L,W,Finite>,cudaFuncAttributeMaxDynamicSharedMemorySize,shared_bytes),"configure fused stream kernel");
+            configured=true;
+        }
+        if(!k_){
             k_=k;
         }else if(k!=k_)throw std::logic_error("fused stream plan reused for a different job depth");
         left_.bind(api,a,m,k,block_rows,L?L:k);right_.bind(api,b,width,k,block_cols,W?W:k);

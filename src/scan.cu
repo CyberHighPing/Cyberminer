@@ -338,7 +338,7 @@ __global__ void pack_k_segments(const uint4* input,uint4* out,size_t vectors,int
 }
 
 struct Options {
-    int m=0, n=0, k=0, h=4, w=128, rows=512, cols=8192, ks=-1, device=0, hit_capacity=256;
+    int m=0, n=0, k=0, h=4, w=128, rows=512, cols=8192, ks=-1, device=0, hit_capacity=4096;
     unsigned bench_seed=0;
     int row_pad=0;
     std::string a, b, out, dump, lanes, variant="auto", params, native_job, roots_out, cancel_file;
@@ -423,7 +423,10 @@ static Options parse(int argc, char** argv) {
                o.variant=="packed64" || o.variant=="packed128";
 #ifdef PEARL_WITH_CUTLASS
     if(o.variant==pearl_fused_stream::name){
-        if(!o.stream_b||o.h!=16||(o.w!=32 && !((o.w==48||o.w==96)&&right_resident::enabled()&&(o.cols==49152||o.cols==36864||o.cols==6912||o.cols==3456||(o.cols==o.n&&o.n%192==0)))))throw std::invalid_argument("sm120-fused-stream requires --stream-b and 16x32 tickets");
+        const int req_tn = (o.w == 112) ? 224 : 192;
+        const bool wide_ok = (o.w==48||o.w==96||o.w==112) && right_resident::enabled() &&
+                             o.cols>=req_tn && (o.cols%req_tn)==0 && (o.n%o.cols)==0;
+        if(!o.stream_b||o.h!=16||(o.w!=32 && !wide_ok))throw std::invalid_argument("sm120-fused-stream requires --stream-b and aligned 16x32 or 16x48/16x96/16x112 tickets");
         known=true;o.ks=o.k;
     }
     if (pearl_cutlass::recognized(o.variant)) { known=true; o.ks=o.k; }
@@ -760,7 +763,9 @@ static int scan_attempt(const Options& o, WorkerBufferCache* pool, bool allow_ex
             word* const product=overlap && (passes&1)?alternate.ptr:c.ptr;
             if(overlap && passes>=2) CUDA(cudaStreamWaitEvent(nullptr,phases[passes-2].end.value,0));
             CUDA(cudaEventRecord(timing.start.value));
-            const dim3 grid((n+bn-1)/bn,(m+BM-1)/BM);
+            const unsigned gy = unsigned((m + BM - 1) / BM);
+            if (gy > 65535u) throw std::invalid_argument("pass rows exceed CUDA 2D grid.y limit (65535); reduce --rows-per-pass");
+            const dim3 grid((n+bn-1)/bn, gy);
             const size_t count=size_t(m/o.h)*(n/o.w)*16;
             const int fold_cols=deferred?o.n/o.w:n/o.w;
             const size_t first_word=deferred && count?(size_t(row0/o.h)*fold_cols+col0/o.w)*16:0;
@@ -904,8 +909,8 @@ static int scan_attempt(const Options& o, WorkerBufferCache* pool, bool allow_ex
              <<",\"free_before_buffers\":"<<available0<<",\"free_after_buffers\":"<<available1
              <<",\"device_total_bytes\":"<<total<<",\"gemm_ms\":"<<gemm_ms
              <<",\"fold_ms\":"<<fold_ms<<",\"scan_wall_s\":"<<elapsed
-             <<",\"kernel_tmac_s\":"<<double(macs)/gemm_ms/1e9
-             <<",\"scan_equivalent_th_s\":"<<double(eligible)/elapsed/1e12
+             <<",\"kernel_tmac_s\":"<<(gemm_ms>0.0?double(macs)/gemm_ms/1e9:0.0)
+             <<",\"scan_equivalent_th_s\":"<<(elapsed>0.0?double(eligible)/elapsed/1e12:0.0)
              <<",\"tiles\":"<<size_t(o.m/o.h)*(o.n/o.w)
              <<",\"unpaired_rows\":"<<o.m%o.h<<",\"unpaired_cols\":"<<o.n%o.w
              <<",\"fold_checksum\":";
@@ -927,13 +932,24 @@ static int scan_attempt(const Options& o, WorkerBufferCache* pool, bool allow_ex
 }
 
 static int scan(const Options& o,WorkerBufferCache* pool=nullptr,pearl_device::WorkerPowerReader* power_session=nullptr) {
-    cudaDeviceProp dev{};
-    CUDA(cudaGetDeviceProperties(&dev, o.device));
+    static int s_scan_prop_dev = -1;
+    static cudaDeviceProp s_scan_prop{};
+    if (s_scan_prop_dev != o.device) {
+        CUDA(cudaGetDeviceProperties(&s_scan_prop, o.device));
+        s_scan_prop_dev = o.device;
+    }
+    const cudaDeviceProp& dev = s_scan_prop;
     if (!pearl_device::supported(dev))
         throw std::runtime_error(std::string(pearl_device::select_message));
     pearl_device::PowerWatch board_guard;
     board_guard.start(*pearl_device::profile_for(dev.name), o.device, power_session);
-    if (!pearl_device::supports_scan_shape(dev.name, o.m, o.n, o.k))
+    const bool allow_l2b_shape =
+#ifdef PEARL_WITH_CUTLASS
+        (o.stream_b && right_resident::enabled() && right_resident::l2b_fused_panel_n(o.k, o.n, o.w) > 0 && o.k <= 8192);
+#else
+        false;
+#endif
+    if (!pearl_device::supports_scan_shape(dev.name, o.m, o.n, o.k) && !allow_l2b_shape)
         throw std::invalid_argument("this board supports up to the testnet2 scan dimensions in this build");
 #ifdef PEARL_WITH_CUTLASS
     if(o.stream_b && o.variant==verified_lt::name) {
@@ -1019,13 +1035,15 @@ int main(int argc,char** argv) {
         return 0;
     }
     try {
-        if (argc==2 && (std::string_view(argv[1])=="--device-profile" || std::string_view(argv[1])=="--benchmark-preset")) {
+        if ((argc==2 || (argc==4 && std::string_view(argv[2])=="--device")) &&
+            (std::string_view(argv[1])=="--device-profile" || std::string_view(argv[1])=="--benchmark-preset")) {
+            const int dev_id = (argc == 4) ? number(argv[3], 0, 256) : 0;
             cudaDeviceProp dev{};
-            CUDA(cudaGetDeviceProperties(&dev, 0));
+            CUDA(cudaGetDeviceProperties(&dev, dev_id));
             if (!pearl_device::supported(dev))
                 throw std::invalid_argument(std::string(pearl_device::select_message));
             const auto& profile = *pearl_device::profile_for(dev.name);
-            pearl_device::verify_power(profile, 0);
+            pearl_device::verify_power(profile, dev_id);
             const char* preset = profile.large_scan ? "throughput" : "testnet2";
             if (std::string_view(argv[1])=="--device-profile")
                 std::cout << preset << ' ' << profile.strip_rows << '\n';

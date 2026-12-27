@@ -1,6 +1,9 @@
 # Only reviewed source and the project license are tracked.
 *
 !/LICENSE
+!/formal/
+!/formal/PearlV4Spec.lean
+!/formal/README.md
 !/licenses/
 !/src/
 !/tests/
@@ -16,8 +19,9 @@
 !/fast_prepare.py
 !/fp8miner.py
 !/gateway_miner.py
-!/hashrate.py
 !/gpu_proof.py
+!/gpu_telemetry.py
+!/hashrate.py
 !/host_math.py
 !/host_miner.py
 !/licenses/CUTLASS.txt
@@ -27,6 +31,7 @@
 !/native_job.py
 !/native_scan.py
 !/oc_ctrl.py
+!/patch_sass.py
 !/requirements.txt
 !/sparse_tickets.py
 !/stratum_miner.py
@@ -80,6 +85,8 @@
 !/src/ticket_wire.hpp
 !/src/verified_lt.hpp
 !/src/wide_l2b_sm120.cuh
+!/src/wide_l2b_w8_224_sm120.cuh
+!/src/wide_lds128_sm120.cuh
 !/src/wide_tail.cuh
 !/src/wide_tickets.cuh
 !/src/wide_tickets_sm120.cuh
@@ -90,11 +97,13 @@
 !/tests/test_column_stream.py
 !/tests/test_fast_scan.py
 !/tests/test_gateway_reconnect.py
+!/tests/test_gpu_telemetry.py
 !/tests/test_hashrate.py
 !/tests/test_oc_ctrl.py
 !/tests/test_offline.py
 !/tests/test_proof_profile.py
 !/tests/test_stratum.py
+!/tests/test_v093_fixes.py
 !/vllm/
 !/vllm/.env.example
 !/vllm/README.md

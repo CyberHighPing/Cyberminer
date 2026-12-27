@@ -256,10 +256,11 @@ template<Side operand=Side::B> inline cudaError_t direct_b_leaves(const pearl_jo
     else if(p.k==46080)multi_leaf_b<45,operand>(p,seed,key,cvs,meta,invalid,stream);
     else if(p.k==49152)multi_leaf_b<48,operand>(p,seed,key,cvs,meta,invalid,stream);
 #ifdef PEARL_SCAN_INPUTS
-    else direct_b_leaves_kernel<16,operand><<<blocks,128,0,stream>>>(p.value_chunks,seed,prefix,key,cvs,meta,invalid);
+    else if(p.k==16384)direct_b_leaves_kernel<16,operand><<<blocks,128,0,stream>>>(p.value_chunks,seed,prefix,key,cvs,meta,invalid);
 #else  // PEARL_SCAN_INPUTS
-    else direct_b_leaves_kernel<16,operand><<<blocks,128,0,stream>>>(p.value_chunks,seed,key,cvs,meta,invalid);
+    else if(p.k==16384)direct_b_leaves_kernel<16,operand><<<blocks,128,0,stream>>>(p.value_chunks,seed,key,cvs,meta,invalid);
 #endif  // PEARL_SCAN_INPUTS
+    else return cudaErrorInvalidValue;
     return cudaGetLastError();
 }
 

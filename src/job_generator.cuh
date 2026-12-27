@@ -21,22 +21,47 @@ struct Roots { Digest values,scales,combined; };
 static_assert(sizeof(Digest)==32 && sizeof(Roots)==96,"digest wire layout");
 enum class Side : unsigned char {A='A', B='B'};
 
-// Verified dense operand generators:
-//   0  (stock)  : BLAKE3 keyed XOF triangular distribution in [-127, 127].
-//   76 (eco-k6) : Periodic K=6,144 low-power distribution (1/1 intra-K32 alternating sign on B).
-//   68 (eco-k4) : Periodic K=4,096 low-power distribution (1/1 intra-K32 alternating sign on B).
-//   83 (eco-k3) : Periodic K=3,072 hi=14 low-power distribution (2x smaller proofs, P5 810 MHz tuned).
-//   82 (eco-k2) : Periodic K=2,048 hi=14 low-power distribution (3x smaller proofs, P5 810 MHz tuned).
+// Verified dense operand generators (1:1 bit-exact parity with native_job.py):
+//   0   (stock)      : BLAKE3 keyed XOF triangular distribution in [-127, 127].
+//   76/68/84/83/82   : Classic periodic eco schedules (pat=0, c&1 on B, seed-flip on [192,448)).
+//   223..226         : v0.9.4 opHDk-tuned e=19 schedules (pat=23, Pearl v1.6.2+ tau_pred=16).
+//   231..237         : v0.9.5 zero-sign-flip PERM16 tail-seed schedules (pat=25 c&1, pat=26 AP;
+//                      0.00% Check-3 skippable summands, exact L2/Linf/Check-4 invariance across all 2^256 seeds).
+//   251, 253, 309    : v0.9.6/v0.9.7 Pareto champions (pat=42 ALLPOS revP2, pat=44 e19 sawtooth revP3,
+//                      pat=54 contiguous k32-homogeneous ALLPOS k20-BLK148-AP).
 struct EcoSpec {
-    unsigned k, nblk, n_pos, bulk_end;
+    unsigned k, nblk, n_pos, bulk_end; // pat=25/26/42/44/54: bulk_end holds PERM16 base value p0 (2, 3, or 4)
     signed char spk, bulk, hi;
+    unsigned char pat; // 0=classic, 8=diag-allpos, 9=diag-zero, 23=v094-e19, 25/26=v095-perm16, 42/44=v096-revP, 54=v097-blk148-ap
 };
 PJ_INLINE bool get_eco_spec(int mode, EcoSpec& s) {
     switch (mode) {
-        case 76: s = {6144u, 192u, 6u, 177u, 122, 4, 14}; return true;
-        case 68: s = {4096u, 128u, 6u, 121u, 122, 4, 14}; return true;
-        case 83: s = {3072u,  96u, 5u,  92u, 122, 4, 14}; return true;
-        case 82: s = {2048u,  64u, 5u,  64u, 122, 4, 14}; return true;
+        // Classic periodic presets (pat=0)
+        case 76:  s = {6144u, 192u,  6u, 177u, 122, 4, 14,  0}; return true; // eco-k6
+        case 68:  s = {4096u, 128u,  6u, 121u, 122, 4, 14,  0}; return true; // eco-k4
+        case 84:  s = {3840u, 120u,  6u, 114u, 122, 4, 14,  0}; return true; // eco-k38
+        case 83:  s = {3072u,  96u,  5u,  92u, 122, 4, 14,  0}; return true; // eco-k3
+        case 82:  s = {2048u,  64u,  5u,  64u, 122, 4, 14,  0}; return true; // eco-k2
+#ifdef PEARL_ENABLE_DIAGNOSTIC_MODES
+        case 112: s = {3840u, 120u,  0u,   0u,   0, 0,  0,  9}; return true; // eco-k38-zero (DIAGNOSTIC ONLY)
+        case 113: s = {3840u, 120u,  0u, 108u, 122, 4, 14,  8}; return true; // eco-k38-allpos (DIAGNOSTIC ONLY)
+#endif
+        // v0.9.4 opHDk-minimum schedules (pat=23)
+        case 223: s = {2048u,  64u,  8u,  64u, 110, 4, 13, 23}; return true; // k20-r125-e19
+        case 224: s = {3072u,  96u,  8u,  96u, 120, 4, 14, 23}; return true; // k30-r133-e19
+        case 225: s = {3840u, 120u, 11u, 120u, 120, 4, 14, 23}; return true; // k38-r133-e19
+        case 226: s = {4096u, 128u, 12u, 128u, 120, 4, 14, 23}; return true; // k40-r133-e19
+        // v0.9.5 zero-sign-flip PERM16 tail-seed schedules (0.00% Check-3 skip, Rust Check 1-4 certified)
+        case 231: s = {1024u,  32u,  1u,   3u, 120, 4, 12, 26}; return true; // k10-pm-e18 (AP, opHDk=2.774, 147KB proofs)
+        case 232: s = {1536u,  48u,  2u,   4u, 123, 4, 15, 26}; return true; // k15-pm-e18 (AP, opHDk=2.755, 20.25MiB L2)
+        case 233: s = {2048u,  64u,  4u,   3u, 119, 4, 15, 25}; return true; // k20-pm-e18 (c1, opHDk=2.735, -0.089 vs v094)
+        case 234: s = {3072u,  96u,  7u,   4u, 123, 4, 15, 25}; return true; // k30-pm-e19 (c1, opHDk=2.722)
+        case 235: s = {3840u, 120u, 11u,   4u, 123, 4, 14, 25}; return true; // k38-pm-e19 (c1, opHDk=2.710)
+        case 236: s = {4096u, 128u, 12u,   4u, 123, 4, 14, 25}; return true; // k40-pm-e19 (c1, opHDk=2.702)
+        case 237: s = {2048u,  64u,  6u,   4u, 122, 4, 14, 26}; return true; // k20-ap-e19 (AP, zero sign flips, 0.00% sk16)
+        case 251: s = {2048u,  64u,  5u,   2u,  91, 3, 10, 42}; return true; // k20-AP-b3-revP2 (100% ALLPOS, bulk=3, spk_b=0, revB, 18.5-sigma)
+        case 253: s = {3840u, 120u,  6u,   3u, 119, 4, 14, 44}; return true; // k38-saw5-b4-revP3 (93.8% single-binade e19 sawtooth, revB, 11.1-sigma)
+        case 309: s = {2048u,  64u,148u,   3u, 119, 4, 14, 54}; return true; // k20-BLK148-AP (v0.9.7 100% ALLPOS, c<148 contiguous hi=14, 77% e19, 18.2-sigma)
         default: return false;
     }
 }
@@ -48,19 +73,57 @@ inline int ablation_mode_host() {
         if (!v || !*v || !std::strcmp(v, "stock") || !std::strcmp(v, "0")) return 0;
         if (!std::strcmp(v, "eco-k6") || !std::strcmp(v, "v26b_k6_i1_b14")) return 76;
         if (!std::strcmp(v, "eco-k4") || !std::strcmp(v, "v25_k4_intra1_b14")) return 68;
+        if (!std::strcmp(v, "eco-k38")) return 84;
         if (!std::strcmp(v, "eco-k3")) return 83;
         if (!std::strcmp(v, "eco-k2")) return 82;
-        throw std::invalid_argument("unknown PEARL_OPERAND_MODE (supported: stock, eco-k6, eco-k4, eco-k3, eco-k2)");
+#ifdef PEARL_ENABLE_DIAGNOSTIC_MODES
+        if (!std::strcmp(v, "eco-k38-zero")) return 112;
+        if (!std::strcmp(v, "eco-k38-allpos")) return 113;
+#endif
+        if (!std::strcmp(v, "k20-r125-e19")) return 223;
+        if (!std::strcmp(v, "k30-r133-e19")) return 224;
+        if (!std::strcmp(v, "k38-r133-e19")) return 225;
+        if (!std::strcmp(v, "k40-r133-e19")) return 226;
+        if (!std::strcmp(v, "k10-pm-e18")) return 231;
+        if (!std::strcmp(v, "k15-pm-e18")) return 232;
+        if (!std::strcmp(v, "k20-pm-e18")) return 233;
+        if (!std::strcmp(v, "k30-pm-e19")) return 234;
+        if (!std::strcmp(v, "k38-pm-e19")) return 235;
+        if (!std::strcmp(v, "k40-pm-e19")) return 236;
+        if (!std::strcmp(v, "k20-ap-e19")) return 237;
+        if (!std::strcmp(v, "k20-AP-b3-revP2")) return 251;
+        if (!std::strcmp(v, "k38-saw5-b4-revP3")) return 253;
+        if (!std::strcmp(v, "k20-BLK148-AP")) return 309;
+        throw std::invalid_argument("unknown PEARL_OPERAND_MODE");
     }();
     return cached;
 }
 
 inline const char* operand_mode_name(int mode) {
-    if (mode == 76) return "eco-k6";
-    if (mode == 68) return "eco-k4";
-    if (mode == 83) return "eco-k3";
-    if (mode == 82) return "eco-k2";
-    return "stock";
+    switch (mode) {
+        case 76:  return "eco-k6";
+        case 68:  return "eco-k4";
+        case 84:  return "eco-k38";
+        case 83:  return "eco-k3";
+        case 82:  return "eco-k2";
+        case 112: return "eco-k38-zero";
+        case 113: return "eco-k38-allpos";
+        case 223: return "k20-r125-e19";
+        case 224: return "k30-r133-e19";
+        case 225: return "k38-r133-e19";
+        case 226: return "k40-r133-e19";
+        case 231: return "k10-pm-e18";
+        case 232: return "k15-pm-e18";
+        case 233: return "k20-pm-e18";
+        case 234: return "k30-pm-e19";
+        case 235: return "k38-pm-e19";
+        case 236: return "k40-pm-e19";
+        case 237: return "k20-ap-e19";
+        case 251: return "k20-AP-b3-revP2";
+        case 253: return "k38-saw5-b4-revP3";
+        case 309: return "k20-BLK148-AP";
+        default:  return "stock";
+    }
 }
 
 #ifdef __CUDACC__
@@ -85,63 +148,115 @@ PJ_INLINE bool analytic_seed_flip(const Digest& seed, unsigned c) {
     return ((seed.words[bit >> 5] >> (bit & 31u)) & 1u) != 0u;
 }
 
+PJ_INLINE unsigned char perm16_offset(unsigned nib, unsigned lane4) {
+    static constexpr unsigned char tbl[16][4] = {
+        {0,1,2,3}, {0,1,3,2}, {0,2,1,3}, {0,2,3,1},
+        {0,3,1,2}, {0,3,2,1}, {1,0,2,3}, {1,0,3,2},
+        {1,2,0,3}, {1,2,3,0}, {1,3,0,2}, {1,3,2,0},
+        {2,0,1,3}, {2,0,3,1}, {2,1,0,3}, {2,1,3,0},
+    };
+    return tbl[nib & 15u][lane4 & 3u];
+}
+
 PJ_INLINE signed char analytic_raw_byte(int mode, const Digest& seed, Side side, unsigned col) {
     EcoSpec sp{};
     if (!get_eco_spec(mode, sp)) return 0;
     const unsigned c = unsigned(col % sp.k);
-    const unsigned b = c >> 5;
-    if (c == 0u && side == Side::A) return sp.spk;
-    if (c == 32u && side == Side::B) return sp.spk;
-    if (b < sp.n_pos) return sp.hi;
-    const signed char mag = (b < sp.bulk_end) ? sp.bulk : sp.hi;
-    const bool base_neg = (side == Side::B) && ((c & 1u) != 0u);
-    return (base_neg ^ analytic_seed_flip(seed, c)) ? static_cast<signed char>(-mag) : mag;
+    const unsigned blk = c >> 5;
+    if (sp.pat == 54u) {
+        if (sp.spk != 0 && c == 0u) return sp.spk;
+        if (c >= sp.k - 256u) {
+            const unsigned idx = c - (sp.k - 256u);
+            const unsigned nib_idx = idx >> 2;
+            const unsigned nib = (seed.words[nib_idx >> 3] >> ((nib_idx & 7u) << 2)) & 0xFu;
+            unsigned off = perm16_offset(nib, idx & 3u);
+            if (side == Side::B) off = 3u - off;
+            return static_cast<signed char>(int(sp.bulk_end) + int(off));
+        }
+        return (c < sp.n_pos) ? sp.hi : sp.bulk;
+    }
+    if (sp.pat == 42u) {
+        if (sp.spk != 0 && c == 0u) return sp.spk;
+        if (c >= sp.k - 256u) {
+            const unsigned idx = c - (sp.k - 256u);
+            const unsigned nib_idx = idx >> 2;
+            const unsigned nib = (seed.words[nib_idx >> 3] >> ((nib_idx & 7u) << 2)) & 0xFu;
+            unsigned off = perm16_offset(nib, idx & 3u);
+            if (side == Side::B) off = 3u - off;
+            return static_cast<signed char>(int(sp.bulk_end) + int(off));
+        }
+        return (blk < sp.n_pos) ? sp.hi : sp.bulk;
+    }
+    if (sp.pat == 44u) {
+        if (sp.spk != 0 && c == 0u) return sp.spk;
+        signed char mag;
+        if (c >= sp.k - 256u) {
+            const unsigned idx = c - (sp.k - 256u);
+            const unsigned nib_idx = idx >> 2;
+            const unsigned nib = (seed.words[nib_idx >> 3] >> ((nib_idx & 7u) << 2)) & 0xFu;
+            unsigned off = perm16_offset(nib, idx & 3u);
+            if (side == Side::B) off = 3u - off;
+            mag = static_cast<signed char>(int(sp.bulk_end) + int(off));
+        } else {
+            const bool is_hi = (blk < sp.n_pos) || (blk >= 60u && blk <= 64u);
+            mag = is_hi ? sp.hi : sp.bulk;
+        }
+        const bool neg = (side == Side::B) && (blk >= 60u && blk <= 64u);
+        return neg ? static_cast<signed char>(-mag) : mag;
+    }
+    if (sp.pat == 25u || sp.pat == 26u) {
+        if (sp.spk != 0) {
+            if (c == 0u && side == Side::A) return sp.spk;
+            const unsigned b_spk_col = (sp.n_pos >= 2u) ? 32u : 1u;
+            if (c == b_spk_col && side == Side::B) return sp.spk;
+        }
+        signed char mag;
+        if (c >= sp.k - 256u) {
+            const unsigned idx = c - (sp.k - 256u);
+            const unsigned nib_idx = idx >> 2;
+            const unsigned nib = (seed.words[nib_idx >> 3] >> ((nib_idx & 7u) << 2)) & 0xFu;
+            mag = static_cast<signed char>(int(sp.bulk_end) + int(perm16_offset(nib, idx & 3u)));
+        } else {
+            mag = (blk < sp.n_pos) ? sp.hi : sp.bulk;
+        }
+        const bool neg = (sp.pat == 25u) && (side == Side::B) && (blk >= sp.n_pos) && ((c & 1u) != 0u);
+        return neg ? static_cast<signed char>(-mag) : mag;
+    }
+    if (sp.pat == 23u) {
+        if (sp.spk != 0) {
+            if (c == 0u && side == Side::A) return sp.spk;
+            if (c == 32u && side == Side::B) return sp.spk;
+        }
+        const signed char mag = (blk < sp.n_pos) ? sp.hi : ((blk < sp.bulk_end) ? sp.bulk : sp.hi);
+        bool neg = (blk >= sp.n_pos) && (side == Side::B) && ((c & 1u) != 0u);
+        if (c >= 192u && c < 448u && mag != 0) neg ^= analytic_seed_flip(seed, c);
+        return neg ? static_cast<signed char>(-mag) : mag;
+    }
+    if (sp.pat == 9u) return 0;
+    if (sp.spk != 0) {
+        if (c == 0u && side == Side::A) return sp.spk;
+        if (c == 32u && side == Side::B) return sp.spk;
+    }
+    const signed char mag = (blk < sp.n_pos) ? sp.hi : ((blk < sp.bulk_end) ? sp.bulk : sp.hi);
+    if (mag == 0) return 0;
+    const bool base_neg = (sp.pat == 0u) && (blk >= sp.n_pos) && (side == Side::B) && ((c & 1u) != 0u);
+    const bool flip = (blk >= sp.n_pos) && analytic_seed_flip(seed, c);
+    return (base_neg ^ flip) ? static_cast<signed char>(-mag) : mag;
 }
 
 PJ_INLINE bool fill_ablation_block(int mode, const Digest& seed, Side side, Size index, Word* out8) {
     EcoSpec sp{};
     if (!get_eco_spec(mode, sp)) return false;
     const unsigned blk = unsigned(index % Size(sp.nblk));
-    if (blk < sp.n_pos) {
-        const std::uint8_t b0 = (blk == 0u && side == Side::A) ? std::uint8_t(sp.spk)
-                              : (blk == 1u && side == Side::B) ? std::uint8_t(sp.spk)
-                              : std::uint8_t(sp.hi);
-        const Word whi = Word(std::uint8_t(sp.hi)) * 0x01010101u;
-        out8[0] = Word(b0) | (whi & 0xffffff00u);
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-        for (unsigned i = 1; i < 8; ++i) out8[i] = whi;
-        return true;
-    }
-    const signed char mag = (blk < sp.bulk_end) ? sp.bulk : sp.hi;
-    const std::uint8_t p = static_cast<std::uint8_t>(mag);
-    const std::uint8_t n = static_cast<std::uint8_t>(static_cast<signed char>(-mag));
-    if (blk >= 6u && blk < 14u) {
-        const Word flip = seed.words[blk - 6u];
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-        for (unsigned i = 0; i < 8; ++i) {
-            Word w = 0u;
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-            for (unsigned j = 0; j < 4; ++j) {
-                const bool base_neg = (side == Side::B) && ((j & 1u) != 0u);
-                const bool bit_neg = ((flip >> (4u * i + j)) & 1u) != 0u;
-                w |= Word((base_neg ^ bit_neg) ? n : p) << (8u * j);
-            }
-            out8[i] = w;
+    const unsigned base_c = blk << 5;
+    for (unsigned i = 0; i < 8; ++i) {
+        Word w = 0u;
+        for (unsigned j = 0; j < 4; ++j) {
+            const auto b = static_cast<std::uint8_t>(analytic_raw_byte(mode, seed, side, base_c + 4u * i + j));
+            w |= Word(b) << (8u * j);
         }
-        return true;
+        out8[i] = w;
     }
-    const Word w = (side == Side::A) ? (Word(p) * 0x01010101u)
-                 : (Word(p) | (Word(n) << 8) | (Word(p) << 16) | (Word(n) << 24));
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-    for (unsigned i = 0; i < 8; ++i) out8[i] = w;
     return true;
 }
 

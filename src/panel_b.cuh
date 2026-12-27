@@ -111,7 +111,7 @@ inline cudaError_t commit(Byte* arena,Size capacity,const Plan& p,const Digest& 
         count=p.value_chunks/64;
     }else if(compact){
         return cudaErrorInvalidValue;
-    }else if(!inline_leaves)err=value_leaves(arena,panel_capacity(p),p,seed,key,level,stream,row_params,invalid,side);
+    }else if(!inline_leaves || (p.k % 1024u) != 0u)err=value_leaves(arena,panel_capacity(p),p,seed,key,level,stream,row_params,invalid,side);
 #ifdef PEARL_SCAN_INPUTS
     else if(raw_output && side==pearl_jobgen::Side::A && p.k==16384){
         const auto prefix=pearl_jobgen::raw_prefix(seed,side);
@@ -137,17 +137,75 @@ inline cudaError_t commit(Byte* arena,Size capacity,const Plan& p,const Digest& 
         if(!cuts || count!=(*cuts)[slot].nodes.size())return cudaSuccess;
         return cudaMemcpyAsync((*cuts)[slot].nodes.data(),from,count*sizeof(Digest),cudaMemcpyDeviceToHost,stream);
     };
+    const Size val_cut_count = cuts ? (*cuts)[slot].nodes.size() : 0;
+    bool root_written = false;
     err=save_cut();if(err!=cudaSuccess)return err;
-    while(count>1){const Size n=(count+1)/2;
+    while(count>1){
+        if(count<=1024 && (!cuts || count < val_cut_count)){
+            analytic_fast::fold_top_parents_kernel<<<1,512,0,stream>>>(from,unsigned(count),key,&roots->values);
+            err=cudaGetLastError();if(err!=cudaSuccess)return err;
+            root_written=true;
+            break;
+        }
+        const Size n=(count+1)/2;
         detail::parents_kernel<<<detail::blocks(n),detail::threads,0,stream>>>(from,count,key,to);
         err=cudaGetLastError();if(err!=cudaSuccess)return err;std::swap(from,to);count=n;
         err=save_cut();if(err!=cudaSuccess)return err;
     }
-    err=cudaMemcpyAsync(&roots->values,from,sizeof(Digest),cudaMemcpyDeviceToDevice,stream);if(err!=cudaSuccess)return err;
-    if(!analytic_fast::try_launch_scale_tree_l6(p,key,level,next,&roots->scales,stream,
-                                                cuts?(*cuts)[slot+2].nodes.data():nullptr,cuts?(*cuts)[slot+2].nodes.size():0,err)){
-        err=detail::tree<true>(nullptr,p.scale_bytes,p.scale_chunks,key,level,next,&roots->scales,stream,
-                              cuts?(*cuts)[slot+2].nodes.data():nullptr,cuts?(*cuts)[slot+2].nodes.size():0);
+    if(!root_written){
+        err=cudaMemcpyAsync(&roots->values,from,sizeof(Digest),cudaMemcpyDeviceToDevice,stream);if(err!=cudaSuccess)return err;
+    }
+    // v0.9.0 Scale-Tree 4-entry LRU cache (scales are constant 1.0 BF16, independent of seed!).
+    struct ScaleCacheEntry {
+        Digest key{};
+        Size chunks = 0;
+        bool has_cut = false;
+        Digest root{};
+        std::vector<Digest> cut;
+        std::uint64_t stamp = 0;
+    };
+    static ScaleCacheEntry s_scale_cache[4];
+    static std::uint64_t s_scale_stamp = 0;
+    const bool want_cut = (cuts != nullptr && (*cuts)[slot+2].nodes.size() > 0);
+    int hit_idx = -1;
+    if (analytic_fast::can_fast_commit_plan(p)) {
+        for (int ci = 0; ci < 4; ++ci) {
+            if (s_scale_cache[ci].chunks == p.scale_chunks &&
+                std::memcmp(&s_scale_cache[ci].key, &key, sizeof(Digest)) == 0 &&
+                (!want_cut || (s_scale_cache[ci].has_cut && s_scale_cache[ci].cut.size() == (*cuts)[slot+2].nodes.size()))) {
+                hit_idx = ci;
+                break;
+            }
+        }
+    }
+    if (hit_idx >= 0) {
+        s_scale_cache[hit_idx].stamp = ++s_scale_stamp;
+        err = cudaMemcpyAsync(&roots->scales, &s_scale_cache[hit_idx].root, sizeof(Digest), cudaMemcpyHostToDevice, stream);
+        if (err == cudaSuccess && want_cut) {
+            std::memcpy((*cuts)[slot+2].nodes.data(), s_scale_cache[hit_idx].cut.data(), s_scale_cache[hit_idx].cut.size() * sizeof(Digest));
+        }
+    } else {
+        if(!analytic_fast::try_launch_scale_tree_l6(p,key,level,next,&roots->scales,stream,
+                                                    cuts?(*cuts)[slot+2].nodes.data():nullptr,cuts?(*cuts)[slot+2].nodes.size():0,err)){
+            err=detail::tree<true>(nullptr,p.scale_bytes,p.scale_chunks,key,level,next,&roots->scales,stream,
+                                  cuts?(*cuts)[slot+2].nodes.data():nullptr,cuts?(*cuts)[slot+2].nodes.size():0);
+        }
+        if (err == cudaSuccess && analytic_fast::can_fast_commit_plan(p)) {
+            int vict = 0;
+            for (int ci = 1; ci < 4; ++ci) if (s_scale_cache[ci].stamp < s_scale_cache[vict].stamp) vict = ci;
+            Digest tmp_root{};
+            err = cudaMemcpyAsync(&tmp_root, &roots->scales, sizeof(Digest), cudaMemcpyDeviceToHost, stream);
+            if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+            if (err == cudaSuccess) {
+                s_scale_cache[vict].root = tmp_root;
+                s_scale_cache[vict].key = key;
+                s_scale_cache[vict].chunks = p.scale_chunks;
+                s_scale_cache[vict].has_cut = want_cut;
+                if (want_cut) s_scale_cache[vict].cut = (*cuts)[slot+2].nodes;
+                else s_scale_cache[vict].cut.clear();
+                s_scale_cache[vict].stamp = ++s_scale_stamp;
+            }
+        }
     }
     if(err!=cudaSuccess)return err;
     detail::operand_kernel<<<1,1,0,stream>>>(roots,key);err=cudaGetLastError();if(err!=cudaSuccess)return err;

@@ -1309,7 +1309,7 @@ class _OptAdapter:
         *,
         mode="joint",
         issued=None,
-        candidate_dir="/tmp/pearl-qwen4-candidates",
+        candidate_dir="./state/qwen4/candidates",
         job_mode="live",
         families="all",
         layers=64,

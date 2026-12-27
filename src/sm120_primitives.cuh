@@ -17,7 +17,7 @@ __device__ __forceinline__ void initialize_barrier(std::uint64_t* p,int count){
 __device__ __forceinline__ void wait_barrier(std::uint64_t* p,int phase){
     const Word address=shared_address(p);Word done;
     do{
-        asm volatile("{.reg .pred p; mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p,[%1],%2,0x100000;"
+        asm volatile("{.reg .pred p; mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p,[%1],%2,0x989680;"
                      "selp.u32 %0,1,0,p;}":"=r"(done):"r"(address),"r"(phase):"memory");
     }while(!done);
 }

@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include "scan_depth.hpp"
 #include "right_plan.cuh"
 #include "panel_order.hpp"
@@ -31,24 +32,28 @@ template<class T> struct PinnedHost {
     PinnedHost& operator=(const PinnedHost&)=delete;
 };
 
-inline int l2b_fused_panel_n(int k, int n) {
+inline int l2b_fused_panel_n(int k, int n, int w = 96) {
     const char* raw = std::getenv("PEARL_L2B_FUSED");
     if (!raw || !*raw || !std::strcmp(raw, "0") || !std::strcmp(raw, "off")) return 0;
+    const int tn = (w == 112) ? 224 : 192;
     if (!std::strcmp(raw, "1") || !std::strcmp(raw, "auto") || !std::strcmp(raw, "on")) {
-        int def = (k >= 6144) ? 3456 : ((k >= 2048) ? 6912 : 13824);
+        int def = (w == 112)
+            ? ((k >= 3840) ? 5376 : 10752)
+            : ((k >= 6144) ? 3456 : ((k >= 2560) ? 6912 : ((k >= 1536) ? 13824 : 20736)));
         return std::min(def, n);
     }
     int v = std::atoi(raw);
-    if (v < 192 || (v % 192) != 0) throw std::invalid_argument("PEARL_L2B_FUSED must be off/auto or a positive multiple of 192");
+    if (v < tn || (v % tn) != 0) throw std::invalid_argument("PEARL_L2B_FUSED must be off/auto or a positive multiple of tile_n");
     return std::min(v, n);
 }
 
 inline int run_l2b_fused(const Options& o, WorkerBufferCache* pool, int panel_n) {
-    constexpr int batch = 4096;
-    const bool wide = o.h == 16 && (o.w == 48 || o.w == 96);
+    const int batch = std::max(4096, panel_n);
+    const int tile_n = (o.w == 112) ? 224 : 192;
+    const bool wide = o.h == 16 && (o.w == 48 || o.w == 96 || o.w == 112);
     const int operand_mode = pearl_jobgen::ablation_mode_host();
     if (!wide || operand_mode == 0 || o.native_job.empty() || !o.resident || !o.deferred ||
-        o.variant != pearl_fused_stream::name || o.n % panel_n != 0 || panel_n % 192 != 0 ||
+        o.variant != pearl_fused_stream::name || o.n % panel_n != 0 || panel_n % tile_n != 0 ||
         o.k > 8192 || (o.k % 256) != 0 || !pearl_geometry::supported_scan_depth(o.k) ||
         o.row_pad || o.k_major || o.fused || !o.dump.empty() || !o.lanes.empty() ||
         direct_main::paired_k32_setting() != 2 || direct_main::selected_grid() != 1)
@@ -56,24 +61,49 @@ inline int run_l2b_fused(const Options& o, WorkerBufferCache* pool, int panel_n)
     const auto start = Clock::now();
     CUDA(cudaSetDevice(o.device));
     CUDA(pearl_jobgen::sync_ablation_mode());
-    cudaDeviceProp dev; CUDA(cudaGetDeviceProperties(&dev, o.device));
-    const int grid_sms = dev.multiProcessorCount;
-    const int gn = panel_n / 192;
-    int gm_step = grid_sms / std::gcd(gn, grid_sms);
-    if (const char* gms = std::getenv("PEARL_L2B_GM"); gms && *gms) {
-        gm_step = std::atoi(gms);
-        if (gm_step < 1 || gm_step > 8 || (gm_step * gn) % grid_sms != 0)
+    static int s_l2b_prop_dev = -1;
+    static cudaDeviceProp s_l2b_prop{};
+    if (s_l2b_prop_dev != o.device) {
+        CUDA(cudaGetDeviceProperties(&s_l2b_prop, o.device));
+        s_l2b_prop_dev = o.device;
+    }
+    const cudaDeviceProp& dev = s_l2b_prop;
+    const int hw_sms = dev.multiProcessorCount;
+    const int gn = panel_n / tile_n;
+    const int max_gm = (o.w == 112) ? 24 : 8;
+    int grid_sms = hw_sms;
+    int gm_step = 0;
+    if (const char* gms = std::getenv("PEARL_L2B_GM"); gms && *gms && std::strcmp(gms, "auto") != 0) {
+        const int req = std::atoi(gms);
+        if (req < 1 || req > max_gm)
             throw std::invalid_argument("invalid PEARL_L2B_GM");
+        if ((req * gn) % hw_sms == 0 && (o.m % (req * 256)) == 0) {
+            gm_step = req;
+        }
+    }
+    if (gm_step == 0) {
+        // Multi-SM safe auto-selection (supports 30/36/48/70/84 SM RTX 50-series)
+        for (int g_try = hw_sms; g_try >= 1 && gm_step == 0; --g_try) {
+            const int step = g_try / std::gcd(gn, g_try);
+            if (step >= 1 && step <= max_gm && (o.m % (step * 256)) == 0) {
+                grid_sms = g_try;
+                gm_step = step;
+            }
+        }
+        if (gm_step == 0)
+            throw std::invalid_argument("M is not divisible by any valid L2-B gm_step * 256 for this GPU SM count");
     }
     const int micro_rows = gm_step * 256;
     if ((o.m % micro_rows) != 0)
         throw std::invalid_argument("M must be a multiple of gm_step * 256 for PEARL_L2B_FUSED");
     const size_t b_panel_bytes = size_t(panel_n) * size_t(o.k);
     const size_t a_slot_bytes = size_t(micro_rows) * size_t(o.k);
-    int ring_slots = (b_panel_bytes + 3 * a_slot_bytes <= (28ull << 20)) ? 3 : 2;
+    int ring_slots = (o.w == 112) ? 1 : ((b_panel_bytes + 3 * a_slot_bytes <= (28ull << 20)) ? 3 : 2);
     if (const char* rs = std::getenv("PEARL_L2B_RING"); rs && *rs) {
         ring_slots = std::atoi(rs);
-        if (ring_slots < 2 || ring_slots > 4) throw std::invalid_argument("PEARL_L2B_RING must be 2..4");
+        const int min_rs = (o.w == 112) ? 1 : 2;
+        const int max_rs = (o.w == 112) ? 1 : 4;
+        if (ring_slots < min_rs || ring_slots > max_rs) throw std::invalid_argument("invalid PEARL_L2B_RING");
     }
     const size_t a_ring_bytes = size_t(ring_slots) * a_slot_bytes;
     native_inputs::Plan job(o.native_job, o.m, o.n, o.k, o.h, o.w);
@@ -81,11 +111,17 @@ inline int run_l2b_fused(const Options& o, WorkerBufferCache* pool, int panel_n)
                                          ((b_panel_bytes + 255) & ~size_t(255)) + a_ring_bytes});
     const size_t f_a_bytes = (size_t(o.k) * 32 + 255) & ~size_t(255);
     const size_t b_noise_bytes = (pearl_noise::scratch_bytes(o.k, batch) + 255) & ~size_t(255);
-    const size_t sync_bytes = 2048;
+    const bool cache_ea_l2b = (o.w == 96 || o.w == 112) && direct_main::l2b_cache_ea_setting();
+    static constexpr size_t kL2bSlots = 2;
+    const size_t sync_stride_bytes = (o.w == 112)
+        ? ((2u * size_t(gm_step * 16) * size_t(gn * 2) * 16 * sizeof(Word) + 255) & ~size_t(255))
+        : size_t(2048);
+    const size_t sync_bytes = kL2bSlots * sync_stride_bytes;
+    const size_t ea_bytes = cache_ea_l2b ? ((size_t(o.m) * 32 + 255) & ~size_t(255)) : 0;
     const size_t meta_bytes = 2 * sizeof(prep_inputs::Row);
-    const size_t scratch_bytes = f_a_bytes + b_noise_bytes + sync_bytes + ((meta_bytes + 63) & ~size_t(63)) + 256;
+    const size_t scratch_bytes = f_a_bytes + b_noise_bytes + sync_bytes + ea_bytes + ((meta_bytes + 63) & ~size_t(63)) + 256;
     const size_t capacity = o.hit_capacity;
-    const size_t extra = capacity * sizeof(pearl_ticket::Hit) + sizeof(pearl_ticket::Count) + sizeof(Word);
+    const size_t extra = kL2bSlots * (capacity * sizeof(pearl_ticket::Hit) + sizeof(pearl_ticket::Count)) + sizeof(Word);
     const size_t base_bytes = arena_bytes + scratch_bytes + extra;
     if (base_bytes > pearl_pool::ceiling) throw std::runtime_error("fused L2-B exceeds VRAM ceiling");
 
@@ -95,9 +131,9 @@ inline int run_l2b_fused(const Options& o, WorkerBufferCache* pool, int panel_n)
         throw std::runtime_error("too little free VRAM for fused L2-B");
 
     pearl_pool::Meter meter;
-    const unsigned l2b_tag = (1u << 23) | (unsigned(panel_n / 192) << 8) | (unsigned(gm_step) << 2) | unsigned(ring_slots);
+    const unsigned l2b_tag = (1u << 25) | (unsigned(cache_ea_l2b) << 24) | (unsigned(grid_sms & 255) << 16) | (unsigned(gn & 255) << 8) | (unsigned(gm_step & 15) << 4) | unsigned(ring_slots & 15);
     pearl_pool::Shape layout{o.device, {o.m, o.n, o.k, o.h, o.w, o.rows, o.cols, o.k, o.row_pad, o.hit_capacity},
-                             {arena_bytes, 0, scratch_bytes, 0, 0, capacity, 1, 1, 0}, l2b_tag, o.variant};
+                             {arena_bytes, 0, scratch_bytes, 0, 0, kL2bSlots * capacity, kL2bSlots, 1, 0}, l2b_tag, o.variant};
     if (pool) { meter = pool->previous_idle_release(); pool->match(&layout, meter); }
     const size_t retained = pool ? pool->retained() : 0;
     std::unique_ptr<RetainedScanPointers> owner;
@@ -105,8 +141,8 @@ inline int run_l2b_fused(const Options& o, WorkerBufferCache* pool, int panel_n)
     auto take = [&](size_t i) { return owner ? owner->take(i) : nullptr; };
     auto* measure = pool ? &meter : nullptr;
     Buffer<Byte> arena(arena_bytes, take(0), measure), scratch(scratch_bytes, take(2), measure);
-    Buffer<pearl_ticket::Hit> hits(capacity, take(6), measure);
-    Buffer<pearl_ticket::Count> count(1, take(7), measure);
+    Buffer<pearl_ticket::Hit> hits(kL2bSlots * capacity, take(6), measure);
+    Buffer<pearl_ticket::Count> count(kL2bSlots, take(7), measure);
     Buffer<Word> invalid(1, take(8), measure);
     size_t free_after; CUDA(cudaMemGetInfo(&free_after, &total));
 
@@ -115,10 +151,10 @@ inline int run_l2b_fused(const Options& o, WorkerBufferCache* pool, int panel_n)
     Byte* f_a_ptr = scratch.ptr;
     Byte* b_scratch = f_a_ptr + f_a_bytes;
     Word* sync_buf = reinterpret_cast<Word*>(b_scratch + b_noise_bytes);
-    auto* meta_pair = reinterpret_cast<prep_inputs::Row*>(reinterpret_cast<Byte*>(sync_buf) + sync_bytes);
-    auto* cert_tmp = reinterpret_cast<Word*>(reinterpret_cast<Byte*>(meta_pair) + ((meta_bytes + 63) & ~size_t(63)));
+    Byte* ea_table_ptr = cache_ea_l2b ? (reinterpret_cast<Byte*>(sync_buf) + sync_bytes) : nullptr;
+    auto* meta_pair = reinterpret_cast<prep_inputs::Row*>(reinterpret_cast<Byte*>(sync_buf) + sync_bytes + ea_bytes);
 
-    CUDA(cudaMemset(invalid.ptr, 0, sizeof(Word)));
+    CUDA(cudaMemsetAsync(invalid.ptr, 0, sizeof(Word), nullptr));
     const auto commit_begin = Clock::now();
     proof_checkpoints::Planes cut_data;
     auto* cuts = proof_checkpoints::enabled() ? &cut_data : nullptr;
@@ -132,26 +168,25 @@ inline int run_l2b_fused(const Options& o, WorkerBufferCache* pool, int panel_n)
     if (!analytic_fast::ensure_row_const(pearl_jobgen::Side::A, unsigned(o.k), job.generator_seed(), sum_a, peak_a) ||
         !analytic_fast::ensure_row_const(pearl_jobgen::Side::B, unsigned(o.k), job.generator_seed(), sum_b, peak_b))
         throw std::runtime_error("PEARL_L2B_FUSED requires uniform analytic row operand mode");
-    analytic_fast::fill_uniform_meta_kernel<<<1, 32>>>(meta_pair + 0, 1, sum_a, peak_a, o.k, invalid.ptr);
-    analytic_fast::fill_uniform_meta_kernel<<<1, 32>>>(meta_pair + 1, 1, sum_b, peak_b, o.k, invalid.ptr);
-    CUDA(cudaGetLastError());
-    prep_inputs::Row r_uni_a{};
-    CUDA(cudaMemcpy(&r_uni_a, meta_pair + 0, sizeof(r_uni_a), cudaMemcpyDeviceToHost));
+    bool ok_a = false, ok_b = false;
+    const prep_inputs::Row h_meta_pair[2] = {
+        pearl_prep::row_coefficients_host(sum_a, peak_a, o.k, ok_a),
+        pearl_prep::row_coefficients_host(sum_b, peak_b, o.k, ok_b)
+    };
+    if (!ok_a || !ok_b) throw std::runtime_error("regenerated source failed the row policy");
+    CUDA(cudaMemcpyAsync(meta_pair, h_meta_pair, sizeof(h_meta_pair), cudaMemcpyHostToDevice, nullptr));
+    const prep_inputs::Row r_uni_a = h_meta_pair[0];
     if (!analytic_fast::ensure_arow_f32(unsigned(o.k), job.generator_seed(), r_uni_a.alpha))
         throw std::runtime_error("failed to upload pre-scaled alpha*row_a table");
-
-    Plan matrix(true, false);
-    const auto desired_fold = native_fold::requested();
-    matrix.certify_native(meta_pair, 2, o.k, cert_tmp, desired_fold, false);
-    if (matrix.fold() != native_fold::Mode::paired)
-        throw std::invalid_argument("PEARL_L2B_FUSED row metadata did not certify paired fold");
-    const double commits = std::chrono::duration<double>(Clock::now() - commit_begin).count();
 
     const auto ea = native_inputs::subkey(state.sa, "pearl/v4/FP8/noise-line");
     const auto fb = native_inputs::subkey(state.sb, "pearl/v4/FP8/noise-line");
     const auto ek = pearl_noise::key_from_bytes(native_inputs::bytes(ea));
     const auto fk = pearl_noise::key_from_bytes(native_inputs::bytes(fb));
     CUDA(pearl_noise::generate_table(fk, 0, 1, 0, o.k, f_a_ptr, nullptr));
+    if (cache_ea_l2b) {
+        CUDA(pearl_noise::generate_table(ek, 0, 0, 0, o.m, ea_table_ptr, nullptr));
+    }
 
     paired_output::File output(o.out), roots(o.roots_out);
     std::istringstream header(job.ticket_header(state));
@@ -204,16 +239,66 @@ inline int run_l2b_fused(const Options& o, WorkerBufferCache* pool, int panel_n)
         streamed_hits += n;
     };
 
-    PinnedHost<pearl_ticket::Count> h_count(1);
-    PinnedHost<pearl_ticket::Hit> h_hits(capacity);
-    Event ev_b0, ev_b1, ev_g1;
+    struct L2bRingSlot {
+        Event ev_b0, ev_b1, ev_g1;
+        Event ev_cnt_done{cudaEventBlockingSync | cudaEventDisableTiming};
+        Event ev_cleared{cudaEventDisableTiming};
+        pearl_ticket::Slab slab{};
+        size_t run_id = 0;
+        int col0 = 0;
+        int r0 = 0;
+        int rows = 0;
+        bool has_b_prep = false;
+        bool is_panel_end = false;
+        bool needs_clear_wait = false;
+    };
+    struct L2bPersistRt {
+        int device = -1;
+        size_t cap = 0;
+        std::unique_ptr<Plan> matrix;
+        std::unique_ptr<FoldStream> copy_stream;
+        std::unique_ptr<PinnedHost<pearl_ticket::Count>> h_count;
+        std::unique_ptr<PinnedHost<pearl_ticket::Hit>> h_hits;
+        std::unique_ptr<std::array<L2bRingSlot, kL2bSlots>> ring;
+        void ensure(int dev_id, size_t need_cap) {
+            if (device != dev_id || !copy_stream) {
+                if (copy_stream) cudaStreamSynchronize(copy_stream->value);
+                matrix = std::make_unique<Plan>(true, false);
+                copy_stream = std::make_unique<FoldStream>(true);
+                h_count = std::make_unique<PinnedHost<pearl_ticket::Count>>(kL2bSlots);
+                ring = std::make_unique<std::array<L2bRingSlot, kL2bSlots>>();
+                h_hits.reset();
+                cap = 0;
+                device = dev_id;
+            }
+            if (cap < need_cap || !h_hits) {
+                h_hits = std::make_unique<PinnedHost<pearl_ticket::Hit>>(need_cap);
+                cap = need_cap;
+            }
+            matrix->reset_job();
+            for (auto& sl : *ring) { sl.needs_clear_wait = false; }
+        }
+    };
+    static L2bPersistRt s_l2b_rt;
+    s_l2b_rt.ensure(o.device, capacity);
+    auto& matrix = *s_l2b_rt.matrix;
+    const auto desired_fold = native_fold::requested();
+    matrix.certify_host_uniform(h_meta_pair[0], h_meta_pair[1], o.k, desired_fold, false);
+    if (matrix.fold() != native_fold::Mode::paired)
+        throw std::invalid_argument("PEARL_L2B_FUSED row metadata did not certify paired fold");
+    const double commits = std::chrono::duration<double>(Clock::now() - commit_begin).count();
+    auto& ring = *s_l2b_rt.ring;
+    auto& copy_stream = *s_l2b_rt.copy_stream;
+    auto& h_count = *s_l2b_rt.h_count;
+    auto& h_hits = *s_l2b_rt.h_hits;
     double b_prep_seconds = 0.0, gemm_ms = 0.0, filter_seconds = 0.0;
     int chunk_rows = o.m;
     if (live_mode) {
-        // Target ~20 TMAC (~200 ms at 100 TH/s) per cancel/stream check.
-        const double per_micro = double(micro_rows) * double(panel_n) * double(o.k);
-        const int micros = std::max(1, int(2.0e13 / per_micro));
-        chunk_rows = std::min(o.m, micros * micro_rows);
+        // Balanced chunk split: targets ~20 TMAC (~200 ms) without tiny tail slivers!
+        const double panel_macs = double(o.m) * double(panel_n) * double(o.k);
+        const int chunks = std::max(1, int((panel_macs + 1.0e13) / 2.0e13));
+        const int raw = (o.m + chunks - 1) / chunks;
+        chunk_rows = std::min(o.m, ((raw + micro_rows - 1) / micro_rows) * micro_rows);
     }
     if (const char* cr = std::getenv("PEARL_L2B_CHUNK"); cr && *cr) {
         int v = std::atoi(cr);
@@ -224,69 +309,174 @@ inline int run_l2b_fused(const Options& o, WorkerBufferCache* pool, int panel_n)
     {
         CacheWindow cache(b_panel, b_panel_bytes, dev, /*force_miss_normal=*/true);
         cache_bytes = cache.bytes();
-        for (int col0 = 0; col0 < o.n && !aborted; col0 += panel_n) {
-            if (is_cancelled()) { aborted = true; break; }
-            CUDA(cudaEventRecord(ev_b0.value));
-            CUDA(leaf_packed::prepare(b_panel, panel_n, o.k, std::uint32_t(col0), panel_n,
-                                      fk, fk, job.generator_seed(), batch, b_scratch, b_noise_bytes,
-                                      meta_pair + 1, invalid.ptr, /*build_f=*/(col0 == 0), nullptr,
-                                      nullptr, 0, /*wb_l2=*/true));
-            CUDA(cudaEventRecord(ev_b1.value));
-            const size_t run_id = size_t(col0 / panel_n);
-            for (int r0 = 0; r0 < o.m && !aborted; r0 += chunk_rows) {
-                if (r0 > 0 && is_cancelled()) { aborted = true; break; }
-                const int rows = std::min(chunk_rows, o.m - r0);
-                CUDA(cudaMemsetAsync(count.ptr, 0, sizeof(pearl_ticket::Count), nullptr));
-                CUDA(cudaMemsetAsync(sync_buf, 0, sync_bytes, nullptr));
-                if (r0 > 0) CUDA(cudaEventRecord(ev_b1.value));
-                direct_main::L2bArgs la{};
-                la.a_ring = a_ring; la.f_table = f_a_ptr; la.sync_buf = sync_buf;
-                la.ek = ek; la.r_uni = r_uni_a;
-                la.num_strips = rows / micro_rows;
-                la.ring_slots = ring_slots;
-                la.gm_step = gm_step; la.gn = gn;
-                la.first_row = r0;
-                matrix.run_wide_l2b(o.w, a_ring, b_panel, o.k, rows, panel_n, grid_sms, la,
-                                    col0, int(tile_cols), wire.job, hits.ptr, count.ptr, capacity);
-                ++register_calls;
-                CUDA(cudaEventRecord(ev_g1.value));
-                CUDA(cudaEventSynchronize(ev_g1.value));
-                if (r0 == 0) {
-                    float bms = 0; CUDA(cudaEventElapsedTime(&bms, ev_b0.value, ev_b1.value));
-                    b_prep_seconds += double(bms) / 1000.0;
-                }
-                float gms = 0; CUDA(cudaEventElapsedTime(&gms, ev_b1.value, ev_g1.value));
-                gemm_ms += double(gms);
+        column_stream::DrainOnError drain{copy_stream.value};
+        CUDA(cudaMemsetAsync(count.ptr, 0, kL2bSlots * sizeof(pearl_ticket::Count), nullptr));
+        CUDA(cudaMemsetAsync(sync_buf, 0, sync_bytes, nullptr));
 
+        int next_col0 = 0, next_r0 = 0, b_panel_col0 = -1;
+        size_t head = 0, tail = 0, inflight = 0;
+
+        auto launch_next = [&]() {
+            const size_t s = tail;
+            L2bRingSlot& sl = ring[s];
+            const int col0 = next_col0;
+            const int r0 = next_r0;
+            const int rows = std::min(chunk_rows, o.m - r0);
+            sl.has_b_prep = (r0 == 0);
+            sl.is_panel_end = (r0 + rows >= o.m);
+            sl.run_id = size_t(col0 / panel_n);
+            sl.col0 = col0;
+            sl.r0 = r0;
+            sl.rows = rows;
+            sl.slab = pearl_ticket::Slab{size_t(r0 / o.h), size_t(col0 / o.w), tile_cols, size_t(rows / o.h), panel_tcols};
+            if (sl.needs_clear_wait) {
+                CUDA(cudaStreamWaitEvent(nullptr, sl.ev_cleared.value, 0));
+                sl.needs_clear_wait = false;
+            }
+            if (sl.has_b_prep) {
+                CUDA(cudaEventRecord(sl.ev_b0.value));
+                CUDA(leaf_packed::prepare(b_panel, panel_n, o.k, std::uint32_t(col0), panel_n,
+                                          fk, fk, job.generator_seed(), batch, b_scratch, b_noise_bytes,
+                                          meta_pair + 1, invalid.ptr, /*build_f=*/(col0 == 0), nullptr,
+                                          nullptr, 0, /*wb_l2=*/true, tile_n));
+                b_panel_col0 = col0;
+            }
+            CUDA(cudaEventRecord(sl.ev_b1.value));
+            direct_main::L2bArgs la{};
+            la.a_ring = a_ring; la.f_table = f_a_ptr; la.ea_table = ea_table_ptr;
+            la.sync_buf = sync_buf + s * (sync_stride_bytes / sizeof(Word));
+            la.ek = ek; la.r_uni = r_uni_a;
+            la.num_strips = rows / micro_rows;
+            la.ring_slots = ring_slots;
+            la.gm_step = gm_step; la.gn = gn;
+            la.first_row = r0;
+            la.tiles_per_sm = (gm_step * gn) / grid_sms;
+            la.stagger_ns = direct_main::l2b_stagger_ns_setting();
+            la.swz = direct_main::l2b_swz_setting();
+            matrix.run_wide_l2b(o.w, a_ring, b_panel, o.k, rows, panel_n, grid_sms, la,
+                                col0, int(tile_cols), wire.job, hits.ptr + s * capacity, count.ptr + s, capacity);
+            ++register_calls;
+            CUDA(cudaEventRecord(sl.ev_g1.value));
+            CUDA(cudaStreamWaitEvent(copy_stream.value, sl.ev_g1.value, 0));
+            CUDA(cudaMemcpyAsync(h_count.ptr + s, count.ptr + s, sizeof(pearl_ticket::Count),
+                                 cudaMemcpyDeviceToHost, copy_stream.value));
+            CUDA(cudaEventRecord(sl.ev_cnt_done.value, copy_stream.value));
+
+            next_r0 += rows;
+            if (next_r0 >= o.m) { next_r0 = 0; next_col0 += panel_n; }
+            tail = (tail + 1) % kL2bSlots;
+            ++inflight;
+        };
+
+        auto retire_head = [&](bool collect_hits) {
+            const size_t s = head;
+            L2bRingSlot& sl = ring[s];
+            CUDA(cudaEventSynchronize(sl.ev_cnt_done.value));
+            if (sl.has_b_prep) {
+                float bms = 0; CUDA(cudaEventElapsedTime(&bms, sl.ev_b0.value, sl.ev_b1.value));
+                b_prep_seconds += double(bms) / 1000.0;
+            }
+            float gms = 0; CUDA(cudaEventElapsedTime(&gms, sl.ev_b1.value, sl.ev_g1.value));
+            gemm_ms += double(gms);
+            if (collect_hits && is_cancelled()) { aborted = true; collect_hits = false; }
+            if (collect_hits) {
                 const auto fb0 = Clock::now();
-                CUDA(cudaMemcpy(h_count.ptr, count.ptr, sizeof(pearl_ticket::Count), cudaMemcpyDeviceToHost));
-                const pearl_ticket::Count cnt = *h_count.ptr;
-                const pearl_ticket::Slab slab{size_t(r0 / o.h), size_t(col0 / o.w), tile_cols, size_t(rows / o.h), panel_tcols};
-                if (cnt > slab.tile_rows * slab.tile_cols) throw std::runtime_error("invalid ticket count in L2-B");
-                if (cnt > capacity) throw std::runtime_error("L2-B hit buffer overflow; increase --hit-capacity");
+                const pearl_ticket::Count cnt = h_count.ptr[s];
+                if (cnt > sl.slab.tile_rows * sl.slab.tile_cols) throw std::runtime_error("invalid ticket count in L2-B");
                 if (cnt > 0) {
-                    CUDA(cudaMemcpy(h_hits.ptr, hits.ptr, size_t(cnt) * sizeof(pearl_ticket::Hit), cudaMemcpyDeviceToHost));
-                    std::sort(h_hits.ptr, h_hits.ptr + cnt,
-                              [](const pearl_ticket::Hit& x, const pearl_ticket::Hit& y) { return x.tile < y.tile; });
+                    const pearl_ticket::Hit* src_hits = h_hits.ptr;
+                    std::vector<pearl_ticket::Hit> ov_host;
+                    if (cnt > capacity) {
+                        // P0-3 overflow recovery: drain stream, ensure b_panel matches sl.col0, replay exact chunk!
+                        CUDA(cudaStreamSynchronize(nullptr));
+                        CUDA(cudaStreamSynchronize(copy_stream.value));
+                        if (b_panel_col0 != sl.col0) {
+                            CUDA(leaf_packed::prepare(b_panel, panel_n, o.k, std::uint32_t(sl.col0), panel_n,
+                                                      fk, fk, job.generator_seed(), batch, b_scratch, b_noise_bytes,
+                                                      meta_pair + 1, invalid.ptr, false, nullptr, nullptr, 0, true, tile_n));
+                            b_panel_col0 = sl.col0;
+                        }
+                        Buffer<pearl_ticket::Hit> ov_dev{size_t(cnt)};
+                        Buffer<pearl_ticket::Count> ov_cnt{1};
+                        Buffer<Word> ov_sync{sync_stride_bytes / sizeof(Word)};
+                        CUDA(cudaMemsetAsync(ov_cnt.ptr, 0, sizeof(pearl_ticket::Count), nullptr));
+                        CUDA(cudaMemsetAsync(ov_sync.ptr, 0, sync_stride_bytes, nullptr));
+                        direct_main::L2bArgs la_ov{};
+                        la_ov.a_ring = a_ring; la_ov.f_table = f_a_ptr; la_ov.ea_table = ea_table_ptr;
+                        la_ov.sync_buf = ov_sync.ptr; la_ov.ek = ek; la_ov.r_uni = r_uni_a;
+                        la_ov.num_strips = sl.rows / micro_rows; la_ov.ring_slots = ring_slots;
+                        la_ov.gm_step = gm_step; la_ov.gn = gn; la_ov.first_row = sl.r0;
+                        la_ov.tiles_per_sm = (gm_step * gn) / grid_sms; la_ov.stagger_ns = 0; la_ov.swz = direct_main::l2b_swz_setting();
+                        matrix.run_wide_l2b(o.w, a_ring, b_panel, o.k, sl.rows, panel_n, grid_sms, la_ov,
+                                            sl.col0, int(tile_cols), wire.job, ov_dev.ptr, ov_cnt.ptr, size_t(cnt),
+                                            /*count_cells=*/false);
+                        pearl_ticket::Count chk = 0;
+                        CUDA(cudaMemcpy(&chk, ov_cnt.ptr, sizeof(chk), cudaMemcpyDeviceToHost));
+                        if (chk != cnt) throw std::runtime_error("inconsistent L2-B replayed ticket count");
+                        ov_host.resize(size_t(cnt));
+                        CUDA(cudaMemcpy(ov_host.data(), ov_dev.ptr, size_t(cnt) * sizeof(pearl_ticket::Hit), cudaMemcpyDeviceToHost));
+                        if (next_r0 > 0 && next_col0 < o.n && b_panel_col0 != next_col0) {
+                            CUDA(leaf_packed::prepare(b_panel, panel_n, o.k, std::uint32_t(next_col0), panel_n,
+                                                      fk, fk, job.generator_seed(), batch, b_scratch, b_noise_bytes,
+                                                      meta_pair + 1, invalid.ptr, false, nullptr, nullptr, 0, true, tile_n));
+                            b_panel_col0 = next_col0;
+                        }
+                        std::sort(ov_host.begin(), ov_host.end(),
+                                  [](const pearl_ticket::Hit& x, const pearl_ticket::Hit& y) { return x.tile < y.tile; });
+                        src_hits = ov_host.data();
+                    } else {
+                        CUDA(cudaMemcpyAsync(h_hits.ptr, hits.ptr + s * capacity, size_t(cnt) * sizeof(pearl_ticket::Hit),
+                                             cudaMemcpyDeviceToHost, copy_stream.value));
+                        CUDA(cudaStreamSynchronize(copy_stream.value));
+                        std::sort(h_hits.ptr, h_hits.ptr + cnt,
+                                  [](const pearl_ticket::Hit& x, const pearl_ticket::Hit& y) { return x.tile < y.tile; });
+                    }
                     for (size_t j = 0; j < cnt; ++j) {
-                        const auto tr = h_hits.ptr[j].tile / tile_cols;
-                        const auto tc = h_hits.ptr[j].tile % tile_cols;
-                        if (tr < slab.tile_row0 || tr - slab.tile_row0 >= slab.tile_rows ||
-                            tc < slab.tile_col0 || tc - slab.tile_col0 >= slab.tile_cols ||
-                            (j && h_hits.ptr[j - 1].tile >= h_hits.ptr[j].tile))
+                        const auto tr = src_hits[j].tile / tile_cols;
+                        const auto tc = src_hits[j].tile % tile_cols;
+                        if (tr < sl.slab.tile_row0 || tr - sl.slab.tile_row0 >= sl.slab.tile_rows ||
+                            tc < sl.slab.tile_col0 || tc - sl.slab.tile_col0 >= sl.slab.tile_cols ||
+                            (j && src_hits[j - 1].tile >= src_hits[j].tile))
                             throw std::runtime_error("unexpected L2-B ticket location");
                     }
-                    order.append(run_id, h_hits.ptr, size_t(cnt));
-                    if (live_mode) emit_live_hits(h_hits.ptr, size_t(cnt));
+                    order.append(sl.run_id, src_hits, size_t(cnt));
+                    if (live_mode) emit_live_hits(src_hits, size_t(cnt));
                 }
                 filter_seconds += std::chrono::duration<double>(Clock::now() - fb0).count();
-                if (!coverage.append(slab)) throw std::runtime_error("overlapping or incomplete L2-B coverage");
-                checked_tiles += slab.tile_rows * slab.tile_cols;
-                checked_cells += std::uint64_t(rows) * panel_n;
+                if (!coverage.append(sl.slab)) throw std::runtime_error("overlapping or incomplete L2-B coverage");
+                checked_tiles += sl.slab.tile_rows * sl.slab.tile_cols;
+                checked_cells += std::uint64_t(sl.rows) * panel_n;
                 ++filter_batches;
+                if (sl.is_panel_end) ++panels_done;
             }
-            ++panels_done;
+            CUDA(cudaMemsetAsync(count.ptr + s, 0, sizeof(pearl_ticket::Count), copy_stream.value));
+            CUDA(cudaMemsetAsync(sync_buf + s * (sync_stride_bytes / sizeof(Word)), 0, sync_stride_bytes, copy_stream.value));
+            CUDA(cudaEventRecord(sl.ev_cleared.value, copy_stream.value));
+            sl.needs_clear_wait = true;
+            head = (head + 1) % kL2bSlots;
+            --inflight;
+        };
+
+        if (is_cancelled()) {
+            aborted = true;
+        } else {
+            while (next_col0 < o.n && inflight < kL2bSlots) {
+                if (is_cancelled()) { aborted = true; break; }
+                launch_next();
+            }
+            while (inflight > 0) {
+                if (!aborted && is_cancelled()) aborted = true;
+                retire_head(!aborted);
+                if (!aborted && next_col0 < o.n) {
+                    if (is_cancelled()) aborted = true;
+                    else launch_next();
+                }
+            }
         }
+        // P0-2: ALWAYS drain copy_stream before releasing/reusing arena/scratch/sync_buf!
+        if (aborted) CUDA(cudaStreamSynchronize(nullptr));
+        CUDA(cudaStreamSynchronize(copy_stream.value));
+        for (auto& sl : ring) sl.needs_clear_wait = false;
         Word bad = 0; CUDA(cudaMemcpy(&bad, invalid.ptr, sizeof(bad), cudaMemcpyDeviceToHost));
         if (bad) throw std::runtime_error("regenerated source failed the row policy");
     }
@@ -347,13 +537,15 @@ inline int run_l2b_fused(const Options& o, WorkerBufferCache* pool, int panel_n)
               << ",\"requested_native_fold\":\"" << native_fold::name(desired_fold) << "\",\"actual_native_fold\":\"" << native_fold::name(matrix.fold()) << "\""
               << ",\"rect_fold_kernel\":\"fused\",\"operand_mode\":\"" << pearl_jobgen::operand_mode_name(operand_mode)
               << "\",\"wide_kernel\":\"l2b-" << wk_name << "\""
+              << ",\"smem_load\":\"" << (analytic_fast::lds128_mode_enabled() ? "lds128" : "ldsm4")
+              << "\",\"tma_hint\":" << analytic_fast::tma_hint_setting()
               << (live_mode ? (aborted ? ",\"aborted\":true" : ",\"aborted\":false") : "")
               << "}\n";
     return 0;
 }
 
 inline int run(const Options& o,WorkerBufferCache* pool) {
-    if (const int pn = l2b_fused_panel_n(o.k, o.n); pn > 0) {
+    if (const int pn = l2b_fused_panel_n(o.k, o.n, o.w); pn > 0) {
         return run_l2b_fused(o, pool, pn);
     }
     constexpr int window_m=4096,batch=4096;
@@ -395,7 +587,13 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
     if(base_bytes>pearl_pool::ceiling)throw std::runtime_error("right residency exceeds 7168 MiB");
     CUDA(cudaSetDevice(o.device));
     CUDA(pearl_jobgen::sync_ablation_mode());
-    cudaDeviceProp dev;CUDA(cudaGetDeviceProperties(&dev,o.device));
+    static int s_p3_prop_dev = -1;
+    static cudaDeviceProp s_p3_prop{};
+    if (s_p3_prop_dev != o.device) {
+        CUDA(cudaGetDeviceProperties(&s_p3_prop, o.device));
+        s_p3_prop_dev = o.device;
+    }
+    const cudaDeviceProp& dev = s_p3_prop;
     size_t free_before,total;CUDA(cudaMemGetInfo(&free_before,&total));
     const size_t available=pool?pool->admission_available(o.device,free_before,total):free_before;
     if(!pearl_pool::admit(base_bytes,0,false,available).fits)
@@ -441,7 +639,15 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
     const size_t explicit_bytes=base_bytes+layout.capacities[1];
     const bool packed=packed_selected();
     const bool pair_columns=!wide && o.m==131072 && o.n==131072 && o.k==16384 && !std::strcmp(dev.name,"NVIDIA GeForce RTX 5070");
-    Plan matrix(packed,pair_columns);
+    static int s_p3_plan_dev=-1;
+    static bool s_p3_plan_packed=false, s_p3_plan_pair=false;
+    static std::unique_ptr<Plan> s_p3_plan;
+    if(!s_p3_plan || s_p3_plan_dev!=o.device || s_p3_plan_packed!=packed || s_p3_plan_pair!=pair_columns){
+        s_p3_plan=std::make_unique<Plan>(packed,pair_columns);
+        s_p3_plan_dev=o.device; s_p3_plan_packed=packed; s_p3_plan_pair=pair_columns;
+    }
+    Plan& matrix=*s_p3_plan;
+    matrix.reset_job();
     size_t free_after;CUDA(cudaMemGetInfo(&free_after,&total));
     auto* meta_a=reinterpret_cast<prep_inputs::Row*>(scratch.ptr+meta_offset);
     auto* meta_b=meta_a+o.m;
@@ -474,7 +680,7 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
     const bool single_paired=queue_slots==1 && o.k==2048 && direct_main::paired_k32_setting()==2;
     const int reg_mode=packed&&matrix.fold()==native_fold::Mode::paired&&o.n%192==0&&(queue_slots>1||wide||single_paired)
                        &&direct_main::selected_grid()==1?requested_reg:0;
-    if(direct_main::paired_k32_setting() && (reg_mode!=2 || ((o.k!=2048 && o.k!=6144 && o.k!=13312 && o.k!=16384) && !(wide && (o.k==1024 || o.k==2048 || o.k==3072 || o.k==4096 || o.k==6144 || o.k==8192 || o.k==10240 || o.k==12288 || o.k==16384 || o.k==18432 || o.k==24576 || o.k==27648 || o.k==32768 || o.k==36864 || o.k==46080 || o.k==49152)))))
+    if(direct_main::paired_k32_setting() && (reg_mode!=2 || ((o.k!=2048 && o.k!=6144 && o.k!=13312 && o.k!=16384) && !(wide && pearl_geometry::supported_scan_depth(o.k) && o.k!=13312))))
         throw std::invalid_argument("paired K32 requires compatible register-hash panels");
     if(wide && (reg_mode!=2 || direct_main::paired_k32_setting()!=2 || !direct_a || strip%256 || o.m%256))
         throw std::invalid_argument("wide tickets require exact full-grid packed register scan");
@@ -492,10 +698,16 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
     const int body=body_columns(o.n);
     const bool fast_prep_on=analytic_fast::fast_prep_enabled();
     double prepare_seconds=0,b_prep_seconds=0;
+    static int s_b_dev=-1;
     static cudaEvent_t s_b0=nullptr,s_b1=nullptr;
     bool b_ev_used=false;
     if(fast_prep_on && packed){
-        if(!s_b0){CUDA(cudaEventCreate(&s_b0));CUDA(cudaEventCreate(&s_b1));}
+        if(!s_b0 || s_b_dev!=o.device){
+            if(s_b0){cudaEventDestroy(s_b0);s_b0=nullptr;}
+            if(s_b1){cudaEventDestroy(s_b1);s_b1=nullptr;}
+            CUDA(cudaEventCreate(&s_b0));CUDA(cudaEventCreate(&s_b1));
+            s_b_dev=o.device;
+        }
         CUDA(cudaEventRecord(s_b0));
         CUDA(leaf_packed::prepare(b,o.n,o.k,0,body,fk,fk,job.generator_seed(),batch,scratch.ptr,noise_bytes,meta_b,invalid.ptr,true,nullptr,e_all,cache_ea?o.m:0));
         CUDA(cudaEventRecord(s_b1));
@@ -616,10 +828,26 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
                 if(!packed)job.regenerate_a(a,stage_bytes,first,rows,nullptr);
                 prepare_a(first,rows,!f_a_built && !cache_ea);
                 f_a_built=true;
-                if(wide)replay_matrix->run_wide_ticket(o.w,true,a,b,folded,o.k,rows,o.n,first,wire.job,nullptr,nullptr,0);
-                else if(single_paired)replay_matrix->run_reg(1,a,b,folded,o.k,rows,o.n,first,wire.job,nullptr,nullptr,0);
-                else replay_matrix->run(a,b,folded,o.k,rows,o.n);
-                CUDA(pearl_ticket::filter_slab(folded,slab,wire.job,ticket_area,counter,capacity,nullptr,emit));
+                if(wide && analytic_fast::lds128_mode_enabled()){
+                    pearl_ticket::Count need=0;
+                    CUDA(cudaMemcpy(&need,counter,sizeof(need),cudaMemcpyDeviceToHost));
+                    Buffer<pearl_ticket::Hit> ov_dev{size_t(need)};
+                    Buffer<pearl_ticket::Count> ov_cnt{1};
+                    CUDA(cudaMemsetAsync(ov_cnt.ptr,0,sizeof(pearl_ticket::Count),nullptr));
+                    replay_matrix->run_wide_ticket(o.w,false,a,b,folded,o.k,rows,o.n,first,wire.job,ov_dev.ptr,ov_cnt.ptr,size_t(need));
+                    pearl_ticket::Count chk=0;
+                    CUDA(cudaMemcpy(&chk,ov_cnt.ptr,sizeof(chk),cudaMemcpyDeviceToHost));
+                    if(chk!=need)throw std::runtime_error("inconsistent lds128 replayed ticket count");
+                    std::vector<pearl_ticket::Hit> ov_h(static_cast<size_t>(need));
+                    CUDA(cudaMemcpy(ov_h.data(),ov_dev.ptr,size_t(need)*sizeof(pearl_ticket::Hit),cudaMemcpyDeviceToHost));
+                    std::sort(ov_h.begin(),ov_h.end(),[](const pearl_ticket::Hit& x,const pearl_ticket::Hit& y){return x.tile<y.tile;});
+                    emit(ov_h.data(),size_t(need));
+                }else{
+                    if(wide)replay_matrix->run_wide_ticket(o.w,true,a,b,folded,o.k,rows,o.n,first,wire.job,nullptr,nullptr,0);
+                    else if(single_paired)replay_matrix->run_reg(1,a,b,folded,o.k,rows,o.n,first,wire.job,nullptr,nullptr,0);
+                    else replay_matrix->run(a,b,folded,o.k,rows,o.n);
+                    CUDA(pearl_ticket::filter_slab(folded,slab,wire.job,ticket_area,counter,capacity,nullptr,emit));
+                }
                 replayed_cells+=std::uint64_t(rows)*o.n;
             };
             size_t head=0,tail=0,inflight=0;
@@ -736,7 +964,13 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
             const bool lean_ev=fast_prep_on && packed && reg_mode==2;
             std::vector<StripTimes> times(lean_ev?0:queue_slots);
             // Reusable event pool avoids per-job event allocation overhead across persistent jobs.
+            static int s_lean_dev=-1;
             static std::vector<cudaEvent_t> s_lean_ev;
+            if(lean_ev && s_lean_dev!=o.device){
+                for(auto ev:s_lean_ev) if(ev) cudaEventDestroy(ev);
+                s_lean_ev.clear();
+                s_lean_dev=o.device;
+            }
             if(lean_ev && s_lean_ev.size()<2*queue_slots+1){
                 const size_t old=s_lean_ev.size(),need=2*queue_slots+1;
                 s_lean_ev.resize(need,nullptr);
@@ -770,10 +1004,26 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
                 if(!packed)job.regenerate_a(a,stage_bytes,first,rows,nullptr);
                 prepare_a(first,rows,!f_a_built && !cache_ea);
                 f_a_built=true;
-                if(wide)replay_matrix->run_wide_ticket(o.w,true,a,b,folded,o.k,rows,o.n,first,wire.job,nullptr,nullptr,0);
-                else if(single_paired)replay_matrix->run_reg(1,a,b,folded,o.k,rows,o.n,first,wire.job,nullptr,nullptr,0);
-                else replay_matrix->run(a,b,folded,o.k,rows,o.n);
-                CUDA(pearl_ticket::filter_slab(folded,slab,wire.job,ticket_area,counter,capacity,nullptr,emit));
+                if(wide && analytic_fast::lds128_mode_enabled()){
+                    pearl_ticket::Count need=0;
+                    CUDA(cudaMemcpy(&need,counter,sizeof(need),cudaMemcpyDeviceToHost));
+                    Buffer<pearl_ticket::Hit> ov_dev{size_t(need)};
+                    Buffer<pearl_ticket::Count> ov_cnt{1};
+                    CUDA(cudaMemsetAsync(ov_cnt.ptr,0,sizeof(pearl_ticket::Count),nullptr));
+                    replay_matrix->run_wide_ticket(o.w,false,a,b,folded,o.k,rows,o.n,first,wire.job,ov_dev.ptr,ov_cnt.ptr,size_t(need));
+                    pearl_ticket::Count chk=0;
+                    CUDA(cudaMemcpy(&chk,ov_cnt.ptr,sizeof(chk),cudaMemcpyDeviceToHost));
+                    if(chk!=need)throw std::runtime_error("inconsistent lds128 replayed ticket count");
+                    std::vector<pearl_ticket::Hit> ov_h(static_cast<size_t>(need));
+                    CUDA(cudaMemcpy(ov_h.data(),ov_dev.ptr,size_t(need)*sizeof(pearl_ticket::Hit),cudaMemcpyDeviceToHost));
+                    std::sort(ov_h.begin(),ov_h.end(),[](const pearl_ticket::Hit& x,const pearl_ticket::Hit& y){return x.tile<y.tile;});
+                    emit(ov_h.data(),size_t(need));
+                }else{
+                    if(wide)replay_matrix->run_wide_ticket(o.w,true,a,b,folded,o.k,rows,o.n,first,wire.job,nullptr,nullptr,0);
+                    else if(single_paired)replay_matrix->run_reg(1,a,b,folded,o.k,rows,o.n,first,wire.job,nullptr,nullptr,0);
+                    else replay_matrix->run(a,b,folded,o.k,rows,o.n);
+                    CUDA(pearl_ticket::filter_slab(folded,slab,wire.job,ticket_area,counter,capacity,nullptr,emit));
+                }
                 replayed_cells+=std::uint64_t(rows)*o.n;
             };
             auto elapsed=[](const Event& x,const Event& y) {
@@ -994,6 +1244,8 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
              <<",\"noise_f_tables_built\":2,\"rect_fold_kernel\":\"fused\""
              <<",\"operand_mode\":\""<<pearl_jobgen::operand_mode_name(operand_mode)<<"\""
              <<",\"wide_kernel\":\""<<wk_name<<"\""
+             <<",\"smem_load\":\""<<(analytic_fast::lds128_mode_enabled()?"lds128":"ldsm4")<<"\""
+             <<",\"tma_hint\":"<<analytic_fast::tma_hint_setting()
              <<",\"b_prep_s\":"<<b_prep_seconds
              <<(live_mode?(aborted?",\"aborted\":true":",\"aborted\":false"):"")
              <<"}\n";

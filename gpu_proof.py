@@ -252,11 +252,13 @@ def check_existing_proof(control_file, roots_file, hits_file, tile, proof_file, 
             "timings":timings}
 
 
-def external_proof(program, directory, tile, out, limit, *, env=None):
+def external_proof(program, directory, tile, out, limit, *, env=None, timeout=60.0, device=None):
     if out.exists(): raise FileExistsError(out)
     cmd=[str(program.resolve()), "--control", str((directory/"control.bin").resolve()),
          "--roots", str((directory/"roots.bin").resolve()), "--tile-index",str(tile),"--out",str(out.resolve())]
-    reply=subprocess.run(cmd,check=True,text=True,capture_output=True,env=env).stdout
+    if device is not None:
+        cmd.extend(["--device", str(device)])
+    reply=subprocess.run(cmd,check=True,text=True,capture_output=True,env=env,timeout=timeout).stdout
     if len(reply)>65536:
         raise ValueError("oversized prover acknowledgement")
     receipt=json.loads(reply)

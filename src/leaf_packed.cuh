@@ -316,44 +316,164 @@ __global__ void mix_analytic_b_fast_impl(Byte* __restrict__ output, int rows, in
     }
 }
 
+__device__ __forceinline__ void frag128_transpose(Word& lo, Word& hi, int lane) {
+    prep_inputs::shuffle_exchange(lo, hi, 1, lane);
+    const Word w0 = __byte_perm(lo, hi, 0x5410);
+    const Word w1 = __byte_perm(lo, hi, 0x7632);
+    lo = w0; hi = w1;
+    prep_inputs::shuffle_exchange(lo, hi, 2, lane);
+    prep_inputs::shuffle_exchange(lo, hi, 1, lane);
+}
+
+// Fragment-permuted B writer for SM120a LDS.128 (SWIZZLE_NONE, 1D/2D TMA TileN*64 B per step).
+// TileN rows/CTA (192 -> rt=0..11, 224 -> rt=0..13) + 3-SHFL post-transpose.
+template<bool GentleMma, bool WbL2 = false, int TileN = 192>
+__global__ void mix_analytic_b_fast_frag128(Byte* __restrict__ output, int rows, int k,
+                                            const Byte* __restrict__ e, const Byte* __restrict__ f,
+                                            const Row* __restrict__ params, int local) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int q = lane & 3;
+    const int base_col = int(blockIdx.x) * 256 + warp * 64;
+    const int row_base = int(blockIdx.y) * TileN;
+    if (base_col >= k || row_base >= rows) return;
+    const int pos = q * 4;
+    const Row r_uni = params[0];
+
+    Word bf0[8], bf1[8];
+    float arx[8], ary[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int frow = base_col + 8 * j + (lane >> 2);
+        bf0[j] = pearl_prep::packed4(f, frow, pos);
+        bf1[j] = pearl_prep::packed4(f, frow, pos + 16);
+        const unsigned col = unsigned(base_col + 8 * j + q * 2);
+        const Word rw = analytic_fast::g_row_b[col >> 2];
+        const unsigned sh = (col & 2u) << 3;
+        arx[j] = __fmul_rn(r_uni.alpha, float(static_cast<signed char>(rw >> sh)));
+        ary[j] = __fmul_rn(r_uni.alpha, float(static_cast<signed char>(rw >> (sh + 8u))));
+    }
+
+    const int tcol = (local / TileN) + int(blockIdx.y);
+    const int step = base_col >> 6;
+    const int steps = k >> 6;
+    Byte* dst_h0 = output + (size_t(tcol) * size_t(steps) + size_t(step)) * size_t(TileN * 64)
+                 + size_t(lane << 4);
+
+    std::uint64_t pol_last = 0;
+    if constexpr (WbL2) {
+        asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_last));
+    }
+
+    constexpr Word ones = 0x7f7f7f7fu;
+    constexpr unsigned short sel = 0;
+#pragma unroll 1
+    for (int rt = 0; rt < TileN / 16; ++rt) {
+        const int row = row_base + rt * 16 + (lane >> 2);
+        const Word a0 = pearl_prep::packed4(e, row, pos);
+        const Word a2 = pearl_prep::packed4(e, row, pos + 16);
+        const Word a1 = pearl_prep::packed4(e, row + 8, pos);
+        const Word a3 = pearl_prep::packed4(e, row + 8, pos + 16);
+        Word r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float v[4] = {};
+            if constexpr (GentleMma) {
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                             "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                             :"+f"(v[0]),"+f"(v[1]),"+f"(v[2]),"+f"(v[3])
+                             :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(bf0[j]),"r"(bf1[j]));
+            } else {
+                asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                             "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%11},{%10},{%11,%11};"
+                             :"+f"(v[0]),"+f"(v[1]),"+f"(v[2]),"+f"(v[3])
+                             :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(bf0[j]),"r"(bf1[j]),"r"(ones),"h"(sel));
+            }
+            const float lo0 = __fmaf_rn(v[0], r_uni.beta, arx[j]);
+            const float hi0 = __fmaf_rn(v[1], r_uni.beta, ary[j]);
+            const Word fb0 = __shfl_sync(0xffffffffu, __float_as_uint(lo0), lane & ~1);
+            const Word p0 = Word(finish_pair(lo0, hi0, ((fb0 >> 8) & 127u) < 112, r_uni));
+
+            const float lo1 = __fmaf_rn(v[2], r_uni.beta, arx[j]);
+            const float hi1 = __fmaf_rn(v[3], r_uni.beta, ary[j]);
+            const Word fb1 = __shfl_sync(0xffffffffu, __float_as_uint(lo1), lane & ~1);
+            const Word p1 = Word(finish_pair(lo1, hi1, ((fb1 >> 8) & 127u) < 112, r_uni));
+
+            const int s4 = j & 3;
+            if (s4 == 0) { r0 = p0; r1 = p1; }
+            else if (s4 == 1) { r0 |= p0 << 16; r1 |= p1 << 16; }
+            else if (s4 == 2) { r2 = p0; r3 = p1; }
+            else {
+                r2 |= p0 << 16; r3 |= p1 << 16;
+                frag128_transpose(r0, r2, lane);
+                frag128_transpose(r1, r3, lane);
+                Byte* p = dst_h0 + ((j >> 2) << 9);
+                // B-native QMMA fragment order: {b[0][0]=r0, b[0][1]=r2, b[1][0]=r1, b[1][1]=r3}
+                if constexpr (WbL2) {
+                    asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                                 :: "l"(p), "r"(r0), "r"(r2), "r"(r1), "r"(r3), "l"(pol_last) : "memory");
+                } else {
+                    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                                 :: "l"(p), "r"(r0), "r"(r2), "r"(r1), "r"(r3) : "memory");
+                }
+            }
+        }
+        dst_h0 += 1024u;
+    }
+}
+
 inline cudaError_t prepare(Byte* output,int rows,int k, std::uint32_t first,int split,
         pearl_noise::Key ek,pearl_noise::Key fk,const Digest& seed,int batch,void* scratch,size_t capacity,
         const Row* meta,Word* invalid,bool build_f,cudaStream_t stream,
-        Byte* ext_e=nullptr,int ext_e_rows=0,bool wb_l2=false){
+        Byte* ext_e=nullptr,int ext_e_rows=0,bool wb_l2=false,int tile_n=192){
     const size_t need=pearl_noise::scratch_bytes(k,batch);
     if(!need||rows<1||rows>=(1<<24)||split<0||split>rows||Size(first)+rows-1>UINT32_MAX||
        !output||(reinterpret_cast<uintptr_t>(output)&3u)||!scratch||(reinterpret_cast<uintptr_t>(scratch)&15u)||
        capacity<need||!meta||(reinterpret_cast<uintptr_t>(meta)&3u)||!invalid||(reinterpret_cast<uintptr_t>(invalid)&3u))
         return cudaErrorInvalidValue;
     const bool wide=(reinterpret_cast<uintptr_t>(output)&15u)==0;
+    const bool frag128=analytic_fast::lds128_mode_enabled();
     Byte* f=static_cast<Byte*>(scratch),*e=f+size_t(k)*32;
     if(build_f){
         const auto s=pearl_noise::generate_table(fk,1,1,0,k,f,stream);
         if(s!=cudaSuccess)return s;
     }
     const int fpb=fast_prep_b_mode();
-    if((wb_l2 || fpb!=0) && wide && split==rows && (rows%192)==0 && (k%256)==0 && k<=8192){
+    if((wb_l2 || fpb!=0) && wide && split==rows && (tile_n==192 || (tile_n==224 && frag128)) && (rows%tile_n)==0 && (k%256)==0 && k<=8192){
         Word sum=0,peak=0;
         if(analytic_fast::ensure_row_const(Side::B,unsigned(k),seed,sum,peak)){
-            Byte* eb=(ext_e && ext_e_rows>=192)?ext_e:e;
-            const int cap_rows=(ext_e && ext_e_rows>=192)?ext_e_rows:batch;
-            const int step=(fpb==2 && !wb_l2)?std::min((cap_rows/192)*192, 192*64):((cap_rows/192)*192);
-            if(step>=192){
+            Byte* eb=(ext_e && ext_e_rows>=tile_n)?ext_e:e;
+            const int cap_rows=(ext_e && ext_e_rows>=tile_n)?ext_e_rows:batch;
+            const int step=(fpb==2 && !wb_l2)?std::min((cap_rows/tile_n)*tile_n, tile_n*64):((cap_rows/tile_n)*tile_n);
+            if(step>=tile_n){
                 for(int local=0;local<rows;local+=step){
                     const int count=std::min(step,rows-local);
                     auto s=pearl_noise::generate_table(ek,1,0,first+local,count,eb,stream);
                     if(s!=cudaSuccess)return s;
                     const dim3 grid(k/256,count/64);
                     const Row* mp=wb_l2?meta:(meta+local);
-                    if(wb_l2)       mix_analytic_b_fast_impl<false, true><<<grid,128,0,stream>>>(output,count,k,eb,f,mp,local);
-                    else if(fpb==2) mix_analytic_b_fast_impl<true, false><<<grid,128,0,stream>>>(output,count,k,eb,f,mp,local);
-                    else            mix_analytic_b_fast_impl<false, false><<<grid,128,0,stream>>>(output,count,k,eb,f,mp,local);
+                    if(frag128){
+                        const dim3 grid_f128(k/256,count/tile_n);
+                        if(tile_n==224){
+                            if(wb_l2)       mix_analytic_b_fast_frag128<false, true,  224><<<grid_f128,128,0,stream>>>(output,count,k,eb,f,mp,local);
+                            else if(fpb==2) mix_analytic_b_fast_frag128<true,  false, 224><<<grid_f128,128,0,stream>>>(output,count,k,eb,f,mp,local);
+                            else            mix_analytic_b_fast_frag128<false, false, 224><<<grid_f128,128,0,stream>>>(output,count,k,eb,f,mp,local);
+                        }else{
+                            if(wb_l2)       mix_analytic_b_fast_frag128<false, true,  192><<<grid_f128,128,0,stream>>>(output,count,k,eb,f,mp,local);
+                            else if(fpb==2) mix_analytic_b_fast_frag128<true,  false, 192><<<grid_f128,128,0,stream>>>(output,count,k,eb,f,mp,local);
+                            else            mix_analytic_b_fast_frag128<false, false, 192><<<grid_f128,128,0,stream>>>(output,count,k,eb,f,mp,local);
+                        }
+                    }else{
+                        if(wb_l2)       mix_analytic_b_fast_impl<false, true><<<grid,128,0,stream>>>(output,count,k,eb,f,mp,local);
+                        else if(fpb==2) mix_analytic_b_fast_impl<true, false><<<grid,128,0,stream>>>(output,count,k,eb,f,mp,local);
+                        else            mix_analytic_b_fast_impl<false, false><<<grid,128,0,stream>>>(output,count,k,eb,f,mp,local);
+                    }
                     s=cudaGetLastError();if(s!=cudaSuccess)return s;
                 }
                 return cudaSuccess;
             }
         }
     }
+    if(frag128) throw std::invalid_argument("PEARL_SMEM_LOAD=lds128 requires PEARL_FAST_PREP=1 with aligned analytic B");
     if(wb_l2)return cudaErrorInvalidValue;
 #ifdef PEARL_SCAN_INPUTS
     const bool use_prefix=wide&&prefix_enabled(k);

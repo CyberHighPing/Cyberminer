@@ -1,5 +1,6 @@
 #pragma once
 #include "prep_gpu.cuh"
+#include "scan_depth.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -26,7 +27,7 @@ __global__ void check_strips(const pearl_prep::Row* rows,size_t count,unsigned* 
 }
 inline Mode certify(Mode desired,const pearl_prep::Row* metadata,size_t rows,int k,unsigned* scratch,bool wide10240=false){
     if(desired==Mode::canonical)return desired;
-    if(!metadata||!rows||!(k==1024||k==2048||k==3072||k==4096||k==6144||k==8192||(k==10240&&wide10240&&desired==Mode::paired)||k==12288||k==13312||k==16384||k==18432||k==20480||k==24576||k==27648||k==32768||k==36864||k==46080||k==49152)||!scratch)return Mode::canonical;
+    if(!metadata||!rows||!pearl_geometry::supported_scan_depth(k)||(k==10240&&!(wide10240&&desired==Mode::paired))||!scratch)return Mode::canonical;
     auto check=[](cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));};
     check(cudaMemsetAsync(scratch,0,sizeof(*scratch)));
     check_strips<<<256,128>>>(metadata,rows,scratch);check(cudaGetLastError());

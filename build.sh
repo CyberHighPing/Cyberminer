@@ -18,7 +18,7 @@ cp -R -- src "$stage/src"
 cp -R -- "$cutlass/include" "$stage/cutlass/include"
 cp -R -- "$cutlass/tools/util/include" "$stage/cutlass/tools/util/include"
 cd -- "$stage"
-flags=(-std=c++17 -O3 --cudart=static --cudadevrt=none --keep --keep-dir .
+flags=(-std=c++17 -O3 --cudart=static --cudadevrt=none --compress-mode=none --keep --keep-dir .
        -gencode arch=compute_120a,code=sm_120a -Isrc
        -Xcompiler "-ffile-prefix-map=$stage=.")
 # Each CUDA executable is a single translation unit with its own device image.
@@ -36,6 +36,15 @@ compile_cuda() {
 }
 compile_cuda src/scan.cu pearl-fp8-scan --expt-relaxed-constexpr -DPEARL_WITH_CUTLASS \
     -Icutlass/include -Icutlass/tools/util/include
+if [[ "${PEARL_PATCH_SASS:-1}" == "1" && -f "$project/patch_sass.py" ]]; then
+    python3 -B "$project/patch_sass.py" pearl-fp8-scan pearl-fp8-scan-reuse pearl-fp8-scan-turbo
+    mv pearl-fp8-scan-reuse pearl-fp8-scan
+    rm -f pearl-fp8-scan-turbo
+    if command -v cuobjdump >/dev/null 2>&1; then
+        bad=$(cuobjdump -sass pearl-fp8-scan 2>&1 | grep -cE 'ERROR|INVALID|\?\?\?' || true)
+        [[ "$bad" == "0" ]] || { echo "SASS verification failed: bad=$bad" >&2; exit 1; }
+    fi
+fi
 compile_cuda src/gpu_proof.cu pearl-fp8-open
 "$cxx" -std=c++17 -O3 -fPIC -shared -fopenmp -ffp-contract=off \
     "-ffile-prefix-map=$stage=." src/fast_prepare.cpp -o fast_prepare.native.so

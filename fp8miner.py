@@ -13,13 +13,15 @@ import time
 from cuda_worker import (CHECKPOINT_SETTING, FAST_GEOMETRY, FAST_STRIP_ROWS, FUSED_STREAM_VARIANT,
                          GEOMETRIES, L2B_STREAM_COLS, RTX_5060_STRIP_ROWS, STREAM_COLS, STREAM_ROWS,
                          WIDE_PRESETS, preset_cols, preset_is_l2b, preset_operand_mode, scanner_session)
+from gpu_telemetry import GpuTelemetry, query_telemetry
 from hashrate import RateDisplay
 from native_scan import Plan, scan_plan, synthetic_headers
 from oc_ctrl import (OverclockError, OverclockSession, add_overclock_arguments,
-                     build_overclock_config, query_status as query_oc_status)
+                     build_overclock_config, eco_level_recommended_preset,
+                     query_status as query_oc_status)
 
 BUILD = Path(__file__).resolve().parent / "build"
-VERSION = "v0.4.0"
+VERSION = "v0.9.8"
 
 
 class PublicArgumentParser(argparse.ArgumentParser):
@@ -54,25 +56,35 @@ def arguments(argv=None):
     pool.add_argument("--attempts", type=int, default=0, help="maximum scans, or zero to continue")
     pool.add_argument("--max-shares", type=int, default=0, help="stop after N accepted shares, or zero to continue")
     pool.add_argument("--ancestor-depth", type=int, choices=range(1,5), default=1)
-    commands.add_parser("oc-status", help="print read-only NVIDIA RM physical clocks, rail mask, and offsets (Linux)")
+    oc_st = commands.add_parser("oc-status", help="print read-only NVIDIA RM driver policy, NVML clocks, rail mask, offsets, telemetry, and --eco-level tiers (Linux)")
+    oc_st.add_argument("--device", type=int, default=None, help="CUDA device ordinal (default: 0)")
+    tel_cmd = commands.add_parser("telemetry", help="print read-only live GPU hardware telemetry (power, core/VRAM/hotspot temp, fan, clocks, P-state, Vcore)")
+    tel_cmd.add_argument("--device", type=int, default=None, help="CUDA device ordinal (default: 0)")
     for command, default in ((bench, None), (mine, "testnet2"), (pool, None)):
         command.add_argument("--no-status", action="store_true", help="hide the live rate lines on stderr")
+        command.add_argument("--no-telemetry", action="store_true", help="omit live GPU power/temperature/clock telemetry from status lines")
+        command.add_argument("--device", type=int, default=None, help="CUDA device ordinal (default: 0)")
         command.add_argument("--preset", choices=GEOMETRIES, default=default,
                              help=f"eco/speed/stock-k6 use 1024000x589824x6144 (16x96); "
-                                  f"eco-k4 uses 1536000x589824x4096 (16x96); "
-                                  f"eco-k3/eco-810 use 1064960x589824x3072 (16x96, P5 810 MHz tuned); "
+                                  f"eco-k4 uses 1536000x589824x4096 (16x96, k40-r133-e19 P3 7001); "
+                                  f"eco-k3/eco-810 use 1064960x589824x3072 (16x96); "
                                   f"eco-k2 uses 1474560x589824x2048 (16x96, 3x smaller proofs); "
-                                  f"eco-l2b uses 1048576x552960x3072 (16x96, zero-DRAM ~23 MB VRAM, 1.49 TH/W low-power); "
+                                  f"eco-l2b uses 1048576x552960x3840 (16x96, k38-saw5-b4-revP3 L2-B 6912 gm=3 swz=3, 650mV crown); "
+                                  f"eco-l2b-k2 uses 1474560x552960x2048 (16x96, k20-BLK148-AP ALLPOS L2-B 13824 gm=3 swz=4, ~295 KB proofs); "
+                                  f"eco-l2b-k15 uses 1474560x552960x1536 (16x96, k15-pm-e18 20.25 MiB L2-B, ~220 KB proofs); "
+                                  f"eco-l2b-k1 uses 1474560x580608x1024 (16x96, k10-pm-e18 20.25 MiB L2-B, ~147 KB proofs); "
+                                  f"eco-l2b-224 uses 1105920x537600x3840 (16x112, 8-warp 256x224 S=3 zero-ping-pong L2-B 5376 gm=6 swz=4); "
+                                  f"eco-l2b-k2-224 uses 1474560x580608x2048 (16x112, 8-warp 256x224 S=2 L2-B 10752 gm=6 swz=4, ~336 KB proofs); "
                                   f"testnet2-eco uses 131072x147456x6144 (16x96); "
                                   f"throughput/testnet2 keep legacy 16x32 geometries (default: {default or 'device-selected'})")
         add_overclock_arguments(command)
     parser.set_defaults(fast_profile=True, scanner=BUILD/"pearl-fp8-scan",
                         gpu_prover=BUILD/"pearl-fp8-open", persistent=True, native_dense=True, stream_b=True,
-                        defer_filter=True, variant=FUSED_STREAM_VARIANT, k_per_pass=0, hit_capacity=256,
+                        defer_filter=True, variant=FUSED_STREAM_VARIANT, k_per_pass=0, hit_capacity=4096,
                         rows_per_pass=STREAM_ROWS, cols_per_pass=STREAM_COLS, cpu_reference=False,
                         native_full_reference=False, rpc_timeout=10.0, poll_seconds=2.0)
     args = parser.parse_args(argv)
-    if args.command == "oc-status":
+    if args.command in ("oc-status", "telemetry"):
         args.overclock = None
         return args
     try:
@@ -81,7 +93,11 @@ def arguments(argv=None):
         parser.error(str(exc))
     args.automatic_preset = args.preset is None
     if args.automatic_preset:
-        args.preset = "eco" if args.command == "pool" else "throughput"  # resolved against the visible device
+        rec = eco_level_recommended_preset(args.overclock.eco_level)
+        if rec is not None:
+            args.preset = rec
+        else:
+            args.preset = "eco" if args.command == "pool" else "throughput"  # resolved against the visible device
     default_checkpoints = "1" if args.command == "pool" or (args.command == "mine" and args.preset in ("testnet2", *WIDE_PRESETS)) else "0"
     args.proof_checkpoints = os.environ.get(CHECKPOINT_SETTING, default_checkpoints)
     if args.proof_checkpoints not in ("0", "1"):
@@ -105,9 +121,11 @@ class UnsupportedPreset(ValueError):
 
 
 def resolve_device_preset(args):
+    cmd = [str(args.scanner), "--device-profile"]
+    if getattr(args, "device", None) is not None:
+        cmd.extend(["--device", str(args.device)])
     try:
-        raw = subprocess.check_output([str(args.scanner), "--device-profile"],
-                                      stderr=subprocess.PIPE, text=True, timeout=15)
+        raw = subprocess.check_output(cmd, stderr=subprocess.PIPE, text=True, timeout=15)
     except subprocess.CalledProcessError as exc:
         if exc.returncode == 78:
             raise UnsupportedPreset("check the RTX 5080 limit (up to 250 W), zero graphics offset and selected clock profile") from exc
@@ -121,10 +139,10 @@ def resolve_device_preset(args):
     args.strip_rows = rows
     if selected == "throughput":
         return
-    if args.preset == "testnet2":
+    if args.preset in ("testnet2", "testnet2-eco", "eco-l2b", "eco-l2b-k2", "eco-l2b-k15", "eco-l2b-k1", "eco-l2b-224", "eco-l2b-k2-224"):
         return
     if not args.automatic_preset:
-        raise UnsupportedPreset("use --preset testnet2 on the selected GPU in this build")
+        raise UnsupportedPreset("use --preset testnet2, testnet2-eco, eco-l2b, eco-l2b-k2, eco-l2b-k15, eco-l2b-k1, eco-l2b-224, or eco-l2b-k2-224 on the selected GPU in this build")
     args.preset = selected
     args.m, args.n, args.k, h, w = GEOMETRIES[selected]
     args.cols_per_pass = preset_cols(GEOMETRIES[selected], selected)
@@ -134,9 +152,11 @@ def resolve_device_preset(args):
 def benchmark(args):
     preset = getattr(args, "preset", "throughput")
     measure = GEOMETRIES[preset]
-    warm = (min(16384, measure[0]), L2B_STREAM_COLS, *measure[2:]) if preset_is_l2b(args) else (min(339968, measure[0]), *measure[1:])
+    warm_rows = 12288 if preset.endswith("-224") else 16384
+    warm = (min(warm_rows, measure[0]), preset_cols(measure, preset), *measure[2:]) if preset_is_l2b(args) else (min(339968, measure[0]), *measure[1:])
     if args.quick:
-        measure = warm = (STREAM_ROWS, preset_cols(measure, preset), *measure[2:])
+        quick_rows = 12288 if preset.endswith("-224") else STREAM_ROWS
+        measure = warm = (quick_rows, preset_cols(measure, preset), *measure[2:])
     analytic = preset_operand_mode(args) != "stock"
     # A synthetic compact target only controls the returned hit count.
     base_header, base_chain = synthetic_headers(0x18010000)
@@ -173,24 +193,32 @@ def benchmark(args):
 def main(argv=None):
     args = arguments(argv)
     if args.command == "oc-status":
-        print(json.dumps(query_oc_status(), indent=2), flush=True)
+        data = query_oc_status(device=args.device)
+        data["telemetry"] = query_telemetry(device=args.device)
+        print(json.dumps(data, indent=2), flush=True)
+        return 0
+    if args.command == "telemetry":
+        print(json.dumps(query_telemetry(device=args.device), indent=2), flush=True)
         return 0
     if not args.scanner.is_file():
         raise FileNotFoundError("build/pearl-fp8-scan is missing. Run bash build.sh first.")
     if args.command in ("mine", "pool") and not args.gpu_prover.is_file():
         raise FileNotFoundError("build/pearl-fp8-open is missing. Run bash build.sh first.")
     resolve_device_preset(args)
-    oc = OverclockSession(args.overclock) if getattr(args, "overclock", None) and not args.overclock.is_empty() else nullcontext(None)
-    status = nullcontext(None) if args.no_status else RateDisplay(benchmark=args.command=="bench")
-    with oc, status as args.rate_display:
-        if args.command=="bench":
-            print(json.dumps(benchmark(args)), flush=True)
-            return 0
-        if args.command=="pool":
-            from stratum_miner import connect as pool_connect
-            return pool_connect(args)
-        from gateway_miner import connect
-        return connect(args)
+    oc = OverclockSession(args.overclock, device=args.device) if getattr(args, "overclock", None) and not args.overclock.is_empty() else nullcontext(None)
+    use_tel = not args.no_status and not getattr(args, "no_telemetry", False)
+    tel_ctx = GpuTelemetry(device=args.device) if use_tel else nullcontext(None)
+    with oc, tel_ctx as tel:
+        status = nullcontext(None) if args.no_status else RateDisplay(benchmark=args.command == "bench", telemetry=tel)
+        with status as args.rate_display:
+            if args.command == "bench":
+                print(json.dumps(benchmark(args)), flush=True)
+                return 0
+            if args.command == "pool":
+                from stratum_miner import connect as pool_connect
+                return pool_connect(args)
+            from gateway_miner import connect
+            return connect(args)
 
 
 def cli(argv=None):

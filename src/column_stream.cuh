@@ -226,7 +226,8 @@ inline int run(const Options& o,WorkerBufferCache* pool) {
              <<",\"generate_commit_s\":"<<commits<<",\"regenerate_b_s\":"<<regen_ms/1000<<",\"noise_quantize_s\":"<<quantize_s
              <<",\"preload_s\":"<<commits+quantize_s+regen_ms/1000<<",\"ticket_wall_s\":"<<filter_s
              <<",\"gemm_ms\":"<<gemm_ms<<",\"fold_ms\":"<<fold_ms<<",\"scan_wall_s\":"<<wall
-             <<",\"kernel_tmac_s\":"<<double(macs)/gemm_ms/1e9<<",\"scan_equivalent_th_s\":"<<double(macs)/wall/1e12;
+             <<",\"kernel_tmac_s\":"<<(gemm_ms>0.0?double(macs)/gemm_ms/1e9:0.0)
+             <<",\"scan_equivalent_th_s\":"<<(wall>0.0?double(macs)/wall/1e12:0.0);
     if(direct)std::cout<<",\"fused_stream_calls\":"<<fused.calls()
         <<",\"cublaslt_calls\":0,\"cublaslt_attempts\":0,\"cublaslt_fallback_calls\":0,\"cutlass_fallback_calls\":0,\"native_fallback_calls\":0"
         <<",\"cublaslt_workspace_bytes\":0,\"raw_product_buffer_bytes\":"<<product_bytes

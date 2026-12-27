@@ -39,7 +39,9 @@ constexpr bool supported(std::string_view name, int major, int minor, std::uint6
 
 constexpr bool supports_scan_shape(std::string_view name, int m, int n, int k) {
     const Profile* profile = profile_for(name);
-    return profile && (profile->large_scan || (m <= 131072 && n <= 131072 && k <= 16384));
+    return profile && (profile->large_scan ||
+                       (m <= 131072 && n <= 131072 && k <= 16384) ||
+                       (m <= 131072 && n <= 147456 && k <= 6144));
 }
 
 constexpr bool power_allowed(const Profile& profile, unsigned configured_mw, unsigned enforced_mw) {

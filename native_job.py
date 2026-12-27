@@ -38,36 +38,116 @@ def source_chunk(xof,start,count):
     return ((bits[:,0]&127).astype(np.int16)+(bits[:,1]&127)-127).astype(np.int8)
 
 
+_ECO_SPECS = {
+    # mode_name: (k, n_pos, bulk_end, spk, bulk, hi, pat) — 1:1 bit-exact parity with src/job_generator.cuh
+    "eco-k6": (6144, 6, 177, 122, 4, 14, 0),
+    "eco-k4": (4096, 6, 121, 122, 4, 14, 0),
+    "eco-k38": (3840, 6, 114, 122, 4, 14, 0),
+    "eco-k3": (3072, 5, 92, 122, 4, 14, 0),
+    "eco-k2": (2048, 5, 64, 122, 4, 14, 0),
+    "eco-k38-zero": (3840, 0, 0, 0, 0, 0, 9),
+    "eco-k38-allpos": (3840, 0, 108, 122, 4, 14, 8),
+    "k20-r125-e19": (2048, 8, 64, 110, 4, 13, 23),
+    "k30-r133-e19": (3072, 8, 96, 120, 4, 14, 23),
+    "k38-r133-e19": (3840, 11, 120, 120, 4, 14, 23),
+    "k40-r133-e19": (4096, 12, 128, 120, 4, 14, 23),
+    # v0.9.5 zero-sign-flip PERM16 tail-seed champions (bulk_end holds base p0 = 3 or 4)
+    "k10-pm-e18": (1024, 1, 3, 120, 4, 12, 26),
+    "k15-pm-e18": (1536, 2, 4, 123, 4, 15, 26),
+    "k20-pm-e18": (2048, 4, 3, 119, 4, 15, 25),
+    "k30-pm-e19": (3072, 7, 4, 123, 4, 15, 25),
+    "k38-pm-e19": (3840, 11, 4, 123, 4, 14, 25),
+    "k40-pm-e19": (4096, 12, 4, 123, 4, 14, 25),
+    "k20-ap-e19": (2048, 6, 4, 122, 4, 14, 26),
+    # v0.9.6/v0.9.7 silicon-verified Pareto champions (revB tail-seed + c=0 spike / e19 sawtooth / contiguous ALLPOS)
+    "k20-AP-b3-revP2": (2048, 5, 2, 91, 3, 10, 42),
+    "k38-saw5-b4-revP3": (3840, 6, 3, 119, 4, 14, 44),
+    "k20-BLK148-AP": (2048, 148, 3, 119, 4, 14, 54),
+}
+
+_PERM16 = np.array([
+    [0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3], [0, 2, 3, 1],
+    [0, 3, 1, 2], [0, 3, 2, 1], [1, 0, 2, 3], [1, 0, 3, 2],
+    [1, 2, 0, 3], [1, 2, 3, 0], [1, 3, 0, 2], [1, 3, 2, 0],
+    [2, 0, 1, 3], [2, 0, 3, 1], [2, 1, 0, 3], [2, 1, 3, 0],
+], dtype=np.int16)
+
+
 def analytic_row_bytes(mode, side, seed=None):
-    """One period of a verified low-power periodic operand row (matches src/job_generator.cuh)."""
+    """One period of a verified low-power periodic operand row (bit-exact with src/job_generator.cuh)."""
     resolved = normalize_operand_mode(mode)
-    if resolved == "eco-k6":
-        period, n_pos, bulk_end = 6144, 6, 177
-    elif resolved == "eco-k4":
-        period, n_pos, bulk_end = 4096, 6, 121
-    elif resolved == "eco-k3":
-        period, n_pos, bulk_end = 3072, 5, 92
-    elif resolved == "eco-k2":
-        period, n_pos, bulk_end = 2048, 5, 64
-    else:
+    spec = _ECO_SPECS.get(resolved)
+    if spec is None:
         raise ValueError(f"operand mode {resolved} is not periodic")
+    period, n_pos, bulk_end, spk, bulk, hi, pat = spec
     is_a = side in (b"A", "A", 0)
     if not is_a and side not in (b"B", "B", 1):
         raise ValueError(f"unknown operand side: {side!r}")
-    row = np.full(period, 4, dtype=np.int8)
-    row[:n_pos * 32] = 14
-    row[bulk_end * 32:] = 14
-    if not is_a:
-        row[n_pos * 32 + 1::2] = -row[n_pos * 32 + 1::2]
-        row[32] = 122
-    else:
-        row[0] = 122
     if seed is not None:
         raw_seed = bytes(seed)
         if len(raw_seed) != 32:
             raise ValueError("analytic operand seed must be 32 bytes")
-        flips = np.unpackbits(np.frombuffer(raw_seed, dtype=np.uint8), bitorder="little")
-        row[192:448] = np.where(flips != 0, -row[192:448], row[192:448])
+    else:
+        raw_seed = bytes(32)
+
+    cols = np.arange(period, dtype=np.int32)
+    blks = cols >> 5
+
+    if pat in (42, 44, 54):
+        sb = np.frombuffer(raw_seed, dtype=np.uint8)
+        nibs = np.empty(64, dtype=np.int32)
+        nibs[0::2] = sb & 0xF
+        nibs[1::2] = (sb >> 4) & 0xF
+        offs = _PERM16[nibs].reshape(256)
+        if not is_a:
+            offs = 3 - offs
+        if pat == 42:
+            row = np.where(blks < n_pos, hi, bulk).astype(np.int8)
+            row[period - 256 : period] = (bulk_end + offs).astype(np.int8)
+        elif pat == 54:
+            row = np.where(cols < n_pos, hi, bulk).astype(np.int8)
+            row[period - 256 : period] = (bulk_end + offs).astype(np.int8)
+        else:
+            is_hi = (blks < n_pos) | ((blks >= 60) & (blks <= 64))
+            mag = np.where(is_hi, hi, bulk).astype(np.int16)
+            mag[period - 256 : period] = bulk_end + offs
+            neg = (not is_a) & (blks >= 60) & (blks <= 64)
+            row = np.where(neg, -mag, mag).astype(np.int8)
+        if spk != 0:
+            row[0] = spk
+        return row
+
+    if pat in (25, 26):
+        sb = np.frombuffer(raw_seed, dtype=np.uint8)
+        nibs = np.empty(64, dtype=np.int32)
+        nibs[0::2] = sb & 0xF
+        nibs[1::2] = (sb >> 4) & 0xF
+        mag = np.where(blks < n_pos, hi, bulk).astype(np.int16)
+        mag[period - 256 : period] = (bulk_end + _PERM16[nibs]).reshape(256)
+        neg = np.zeros(period, dtype=bool)
+        if pat == 25 and not is_a:
+            m = blks >= n_pos
+            neg[m] = (cols[m] & 1) != 0
+        row = np.where(neg, -mag, mag).astype(np.int8)
+        if spk != 0:
+            row[0 if is_a else (32 if n_pos >= 2 else 1)] = spk
+        return row
+
+    if pat == 9:
+        return np.zeros(period, dtype=np.int8)
+
+    flips = np.unpackbits(np.frombuffer(raw_seed, dtype=np.uint8), bitorder="little").astype(bool)
+    mag = np.where(blks < n_pos, hi, np.where(blks < bulk_end, bulk, hi)).astype(np.int16)
+    neg = np.zeros(period, dtype=bool)
+    if pat in (0, 23) and not is_a:
+        m = blks >= n_pos
+        neg[m] = (cols[m] & 1) != 0
+    sf = np.zeros(period, dtype=bool)
+    sf[192:448] = flips
+    flip = sf & (mag != 0) if pat == 23 else (blks >= n_pos) & sf
+    row = np.where(mag == 0, 0, np.where(neg ^ flip, -mag, mag)).astype(np.int8)
+    if spk != 0:
+        row[0 if is_a else 32] = spk
     return row
 
 
@@ -296,12 +376,12 @@ def arguments():
             a.add_argument("--native-dir",type=Path,help="local pinned official pearl_mining module directory")
             a.add_argument("--full-reference",action="store_true",help="materialize complete CPU reference FP8 planes")
             a.add_argument("--gpu-prover",type=Path,help="external dense V4 Merkle proof constructor executable")
-            a.add_argument("--operand-mode",choices=("stock","eco-k6","eco-k4","eco-k3","eco-k2"),help="dense operand generator mode")
+            a.add_argument("--operand-mode",choices=("stock",*_ECO_SPECS),help="dense operand generator mode")
     a=sub.add_parser("check-proof",help="verify an existing dense proof against a specific returned sparse ticket; reads files only")
     a.add_argument("control",type=Path);a.add_argument("roots",type=Path);a.add_argument("hits",type=Path)
     a.add_argument("tile",type=int,help="global decimal tile index");a.add_argument("proof",type=Path,help="raw V4 proof from the remote GPU")
     a.add_argument("--native-dir",type=Path,help="directory containing the pinned official pearl_mining verifier")
-    a.add_argument("--operand-mode",choices=("stock","eco-k6","eco-k4","eco-k3","eco-k2"),help="dense operand generator mode")
+    a.add_argument("--operand-mode",choices=("stock",*_ECO_SPECS),help="dense operand generator mode")
     return p.parse_args()
 
 

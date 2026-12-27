@@ -35,11 +35,18 @@ def _status_writer(stream):
         os.close(fd)
 
 
+from gpu_telemetry import format_status_suffix
+
+
 class RateDisplay:
-    def __init__(self, *, benchmark=False, stream=None, clock=None):
+    def __init__(self, *, benchmark=False, stream=None, clock=None, telemetry=None, telemetry_min_interval=0.5):
         self.stream = sys.stderr if stream is None else stream
         self.clock = time.perf_counter if clock is None else clock
         self.benchmark = benchmark
+        self.telemetry = telemetry
+        self.telemetry_min_interval = max(0.0, float(telemetry_min_interval))
+        self._last_tel_at = None
+        self._last_tel_snap = None
         self.started = None
         self.phase_name = "warm-up" if benchmark else "starting"
         self.last_rate = None
@@ -52,7 +59,7 @@ class RateDisplay:
     def __enter__(self):
         now = self.clock()
         self.started = now
-        self.pending.append(self._line(now))
+        self.pending.append(self._snapshot(now))
         self.thread = threading.Thread(target=self._report, name="hashrate-display", daemon=True)
         try:
             self.thread.start()
@@ -65,17 +72,17 @@ class RateDisplay:
         with self.condition:
             if not self.benchmark or exc_type is not None:
                 self.phase_name = "stopped" if exc_type is not None else "finished"
-                self.pending.append(self._line(self.clock()))
+                self.pending.append(self._snapshot(self.clock()))
             self.closed = True
             self.condition.notify()
         if self.thread is not None:
-            self.thread.join(timeout=0.2)
+            self.thread.join(timeout=0.5)
 
     def after_warmup(self, now):
         with self.condition:
             self.started = now
             self.phase_name = "scanning"
-            self.pending.append(self._line(now))
+            self.pending.append(self._snapshot(now))
             self.condition.notify()
 
     def phase(self, name):
@@ -94,8 +101,25 @@ class RateDisplay:
             self.total_macs += macs
             self.last_rate = macs / scan_seconds / 1e12 if scan_seconds > 0 else None
             self.phase_name = phase
-            self.pending.append(self._line(now))
+            self.pending.append(self._snapshot(now))
             self.condition.notify()
+
+    def _snapshot(self, now):
+        return (now, self.started, self.phase_name, self.last_rate, self.total_macs, self.scans)
+
+    def _sample_telemetry(self):
+        if self.telemetry is None:
+            return None
+        now = time.monotonic()
+        if self._last_tel_at is not None and (now - self._last_tel_at) < self.telemetry_min_interval:
+            return self._last_tel_snap
+        try:
+            snap = self.telemetry.sample()
+        except Exception:
+            snap = None
+        self._last_tel_at = now
+        self._last_tel_snap = snap
+        return snap
 
     def _report(self):
         with _status_writer(self.stream) as write:
@@ -105,12 +129,13 @@ class RateDisplay:
                 with self.condition:
                     self.condition.wait_for(lambda: self.closed or self.pending, timeout=10)
                     if self.pending:
-                        line = self.pending.popleft()
+                        entry = self.pending.popleft()
                     elif self.closed:
                         return
                     else:
-                        line = self._line(self.clock())
-                # No I/O occurs under the lock shared with the mining thread.
+                        entry = self._snapshot(self.clock())
+                # No I/O or GPU telemetry probe occurs under the lock shared with the mining thread.
+                line = self._format_entry(entry, self._sample_telemetry())
                 try:
                     write(line + "\n")
                 except (BlockingIOError, InterruptedError):
@@ -118,10 +143,16 @@ class RateDisplay:
                 except (OSError, ValueError):
                     return
 
-    def _line(self, now):
-        elapsed = 0.0 if self.started is None else max(0.0, now - self.started)
-        avg = self.total_macs / elapsed / 1e12 if self.scans and elapsed > 0 else None
-        last_text = "--" if self.last_rate is None else f"{self.last_rate:.2f}"
+    def _format_entry(self, entry, tel_snap=None):
+        now, started, phase_name, last_rate, total_macs, scans = entry
+        elapsed = 0.0 if started is None else max(0.0, now - started)
+        avg = total_macs / elapsed / 1e12 if scans and elapsed > 0 else None
+        last_text = "--" if last_rate is None else f"{last_rate:.2f}"
         avg_text = "--" if avg is None else f"{avg:.2f}"
-        return (f"Cyberminer | {self.phase_name} | last scan {last_text} TH/s | "
-                f"session avg {avg_text} TH/s | scans {self.scans} | elapsed {elapsed:.1f}s")
+        base = (f"Cyberminer | {phase_name} | last scan {last_text} TH/s | "
+                f"session avg {avg_text} TH/s | scans {scans} | elapsed {elapsed:.1f}s")
+        suffix = format_status_suffix(tel_snap, rate_th_s=last_rate if last_rate is not None else avg)
+        return f"{base} | {suffix}" if suffix else base
+
+    def _line(self, now):
+        return self._format_entry(self._snapshot(now))

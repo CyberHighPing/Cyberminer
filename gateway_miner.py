@@ -133,9 +133,9 @@ class Job:
         target = wire.get("target")
         bits = struct.unpack_from("<I", header, 72)[0]
         exponent, mantissa = bits >> 24, bits & 0x7fffff
-        if bits & 0x800000 or not mantissa or exponent < 3:
+        if bits & 0x800000 or not mantissa or not 1 <= exponent <= 32:
             raise ValueError("invalid positive compact target for this gateway version")
-        implied = mantissa << (8 * (exponent - 3))
+        implied = (mantissa << (8 * (exponent - 3))) if exponent >= 3 else (mantissa >> (8 * (3 - exponent)))
         if type(target) is not int or not 0 < target < (1 << 256) or target != implied:
             raise ValueError("gateway target and proposed header nBits disagree")
         return cls(header, target, ancestors)
@@ -267,6 +267,13 @@ def run_jobs(args,rpc,miner,worker):
             if not paused:
                 print(json.dumps(progress({"status": "gateway_paused", "reason": str(error)},getattr(args,"fast_profile",False))), flush=True)
             paused = True
+            time.sleep(args.poll_seconds)
+            continue
+        except (ConnectionError, TimeoutError, OSError):
+            if args.attempts != 0:
+                raise
+            if display is not None:
+                display.phase("reconnecting gateway")
             time.sleep(args.poll_seconds)
             continue
         paused = False

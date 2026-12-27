@@ -1,4 +1,5 @@
 #pragma once
+#include "scan_depth.hpp"
 #include "wide_tail.cuh"
 #include "narrow_tail.cuh"
 #include "direct_main.cuh"
@@ -67,6 +68,15 @@ public:
     Plan(const Plan&)=delete;
     std::uint64_t cells()const{return cells_;}
     native_fold::Mode fold()const{return fold_;}
+    void reset_job(){cells_=0;fold_=native_fold::Mode::canonical;}
+    void certify_host_uniform(const pearl_prep::Row& ra,const pearl_prep::Row& rb,int k,native_fold::Mode desired,bool wide10240=false){
+        if(cells_)throw std::logic_error("fold policy was changed after a matrix launch");
+        if(!packed_||desired==native_fold::Mode::canonical){fold_=native_fold::Mode::canonical;return;}
+        const bool k_ok = pearl_geometry::supported_scan_depth(k) &&
+                          (k != 10240 || (wide10240 && desired == native_fold::Mode::paired));
+        const bool ok=k_ok && ra.strip<=112u && (ra.strip&7u)==0 && rb.strip<=112u && (rb.strip&7u)==0;
+        fold_=ok?desired:native_fold::Mode::canonical;
+    }
     void certify_native(const pearl_prep::Row* metadata,size_t count,int k,Word* temporary,native_fold::Mode desired,bool wide10240=false){
         if(cells_)throw std::logic_error("fold policy was changed after a matrix launch");
         if(packed_)fold_=native_fold::certify(desired,metadata,count,k,temporary,wide10240);
@@ -85,12 +95,15 @@ public:
     }
     void run_wide_l2b(int width,Byte* a_ring,const Byte* b_panel,int k,int rows,int panel_n,int grid_sms,
                       const direct_main::L2bArgs& la,int first_col,int full_fold_cols,
-                      const pearl_ticket::Job& job,pearl_ticket::Hit* hits,pearl_ticket::Count* cnt,size_t capacity){
-        if(!packed_||fold_!=native_fold::Mode::paired||panel_n%192)throw std::logic_error("uncertified fused L2-B grid");
+                      const pearl_ticket::Job& job,pearl_ticket::Hit* hits,pearl_ticket::Count* cnt,size_t capacity,
+                      bool count_cells=true){
+        const int tn = (width == 112) ? 224 : 192;
+        if(!packed_||fold_!=native_fold::Mode::paired||panel_n%tn)throw std::logic_error("uncertified fused L2-B grid");
         if(width==48)packed_main_.wide_l2b<48>(a_ring,b_panel,k,panel_n,grid_sms,la,first_col,full_fold_cols,job,hits,cnt,capacity);
         else if(width==96)packed_main_.wide_l2b<96>(a_ring,b_panel,k,panel_n,grid_sms,la,first_col,full_fold_cols,job,hits,cnt,capacity);
+        else if(width==112)packed_main_.wide_l2b<112>(a_ring,b_panel,k,panel_n,grid_sms,la,first_col,full_fold_cols,job,hits,cnt,capacity);
         else throw std::logic_error("unsupported wide ticket");
-        cells_+=std::uint64_t(rows)*panel_n;
+        if(count_cells)cells_+=std::uint64_t(rows)*panel_n;
     }
     void run_reg(int mode,const Byte* a,const Byte* b,Word* out,int k,int rows,int cols,int first,
                  const pearl_ticket::Job& job,pearl_ticket::Hit* hits,pearl_ticket::Count* cnt,size_t capacity){
@@ -125,12 +138,20 @@ public:
     }
 };
 class CacheWindow {
-    cudaStreamAttrValue old_attr_{},cur_attr_{};
-    size_t old_limit_=0,bytes_=0;
-    bool limit_changed_=false,attr_changed_=false;
-    void restore() noexcept {
-        if(attr_changed_){cudaStreamSetAttribute(nullptr,cudaStreamAttributeAccessPolicyWindow,&old_attr_);attr_changed_=false;}
-        if(limit_changed_){cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize,old_limit_);limit_changed_=false;}
+    cudaStreamAttrValue cur_attr_{};
+    size_t bytes_=0;
+    bool attr_changed_=false;
+    struct StickyState {
+        int device = -1;
+        size_t limit_bytes = 0;
+        void* base_ptr = nullptr;
+        size_t num_bytes = 0;
+        cudaAccessProperty miss_prop = cudaAccessPropertyStreaming;
+        bool active = false;
+    };
+    static StickyState& sticky() {
+        static StickyState s;
+        return s;
     }
 public:
     CacheWindow(Byte* ptr,size_t size,const cudaDeviceProp& dev,bool force_miss_normal=false) {
@@ -139,31 +160,43 @@ public:
         if(std::string(raw)!="persist")throw std::invalid_argument("unknown row cache policy");
         if(!dev.persistingL2CacheMaxSize||!dev.accessPolicyMaxWindowSize)
             throw std::runtime_error("device does not expose a persisting L2 window");
+        int cur_dev = 0;
+        wide_tail::check_cuda(cudaGetDevice(&cur_dev),"query current CUDA device");
         bytes_=std::min<size_t>(size,dev.persistingL2CacheMaxSize);
         const size_t window=std::min<size_t>(size,dev.accessPolicyMaxWindowSize);
-        try{
-            wide_tail::check_cuda(cudaDeviceGetLimit(&old_limit_,cudaLimitPersistingL2CacheSize),"read L2 reservation");
-            wide_tail::check_cuda(cudaStreamGetAttribute(nullptr,cudaStreamAttributeAccessPolicyWindow,&old_attr_),"read L2 window");
+        const char* mn=std::getenv("PEARL_STRIP_MISS_NORMAL");
+        const cudaAccessProperty miss_prop=(force_miss_normal||(mn&&!std::strcmp(mn,"1")))?cudaAccessPropertyNormal:cudaAccessPropertyStreaming;
+        auto& st = sticky();
+        if (!st.active || st.device != cur_dev || st.limit_bytes != bytes_) {
             wide_tail::check_cuda(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize,bytes_),"reserve L2 for the strip");
-            limit_changed_=true;
-            cur_attr_={};
-            cur_attr_.accessPolicyWindow.base_ptr=ptr;
-            cur_attr_.accessPolicyWindow.num_bytes=window;
-            cur_attr_.accessPolicyWindow.hitRatio=float(bytes_)/float(window);
-            const char* mn=std::getenv("PEARL_STRIP_MISS_NORMAL");
-            cur_attr_.accessPolicyWindow.hitProp=cudaAccessPropertyPersisting;
-            cur_attr_.accessPolicyWindow.missProp=(force_miss_normal||(mn&&!std::strcmp(mn,"1")))?cudaAccessPropertyNormal:cudaAccessPropertyStreaming;
+            st.device = cur_dev;
+            st.limit_bytes = bytes_;
+            st.base_ptr = nullptr;
+            st.num_bytes = 0;
+            st.active = true;
+        }
+        cur_attr_={};
+        cur_attr_.accessPolicyWindow.base_ptr=ptr;
+        cur_attr_.accessPolicyWindow.num_bytes=window;
+        cur_attr_.accessPolicyWindow.hitRatio=float(bytes_)/float(window);
+        cur_attr_.accessPolicyWindow.hitProp=cudaAccessPropertyPersisting;
+        cur_attr_.accessPolicyWindow.missProp=miss_prop;
+        if (st.base_ptr != ptr || st.num_bytes != window || st.miss_prop != miss_prop) {
             wide_tail::check_cuda(cudaStreamSetAttribute(nullptr,cudaStreamAttributeAccessPolicyWindow,&cur_attr_),"apply row strip L2 window");
-            attr_changed_=true;
-        }catch(...){restore();throw;}
+            st.base_ptr = ptr;
+            st.num_bytes = window;
+            st.miss_prop = miss_prop;
+        }
+        attr_changed_=true;
     }
     void retarget(Byte* ptr) {
         if(!attr_changed_||cur_attr_.accessPolicyWindow.base_ptr==ptr)return;
         cur_attr_.accessPolicyWindow.base_ptr=ptr;
         wide_tail::check_cuda(cudaStreamSetAttribute(nullptr,cudaStreamAttributeAccessPolicyWindow,&cur_attr_),"retarget row strip L2 window");
+        sticky().base_ptr = ptr;
     }
     CacheWindow(const CacheWindow&)=delete;
-    ~CacheWindow(){restore();}
+    ~CacheWindow() = default;
     size_t bytes()const{return bytes_;}
 };
 }
