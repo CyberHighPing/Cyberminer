@@ -265,6 +265,8 @@ def main():
     os.environ.setdefault("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    from runtime_guards import limit_parallel_compiles
+    limit_parallel_compiles()
 
     live_feed = None
     if ns.live_local:

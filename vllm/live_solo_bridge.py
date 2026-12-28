@@ -29,6 +29,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -690,8 +691,81 @@ def submit_verified_candidate(
     return report
 
 
+class OfflineChainFeeder:
+    """Offline hash-linked V4 chain generator for rotation/stress benchmarking.
+
+    Produces valid V4 templates with compact nBits=0x01010000 (decoded target=1),
+    which matches header nBits exactly while guaranteeing zero false block wins.
+    """
+
+    NEVER_WIN_NBITS = 0x01010000  # exponent=1, mantissa=0x010000 -> target=1
+
+    def __init__(self, rotate_s: float = 180.0, *, network: str = "testnet2", pin: str = DEFAULT_PIN, model_rev: str = ""):
+        if not math.isfinite(rotate_s) or rotate_s <= 0:
+            raise ValueError("rotate_s must be finite and positive")
+        self.rotate_s = float(rotate_s)
+        self.network = network
+        self.pin = pin
+        self.model_rev = model_rev or DEFAULT_MODEL_LABELS["qwen4"]
+        # Match pearl_forward._IssueReader's testnet2 activation gate (height > TESTNET2_FP8_HEIGHT).
+        self._height = TESTNET2_FP8_HEIGHT if network == "testnet2" else 1
+        self._ancestors: list[bytes] = [self._make_complete_header(bytes(32), self._height)]
+        self._last_rotate = 0.0
+        self._current: dict | None = None
+
+    @classmethod
+    def _make_complete_header(cls, prev_hash: bytes, height: int) -> bytes:
+        mrkl = hashlib.sha256(f"offline-bench-merkle-{height}".encode("ascii")).digest()
+        inc = struct.pack("<i", 1) + prev_hash + mrkl + struct.pack("<II", 1700000000 + height, cls.NEVER_WIN_NBITS)
+        return inc + hashlib.sha256(f"offline-bench-commit-{height}".encode("ascii")).digest()
+
+    def current_record(self, *, now: float | None = None) -> dict:
+        ts = time.monotonic() if now is None else float(now)
+        if self._current is None or (ts - self._last_rotate) >= self.rotate_s:
+            if self._current is not None:
+                self._height += 1
+                parent_hash = _dsha(self._ancestors[0])
+                self._ancestors.insert(0, self._make_complete_header(parent_hash, self._height))
+                self._ancestors = self._ancestors[:4]
+            tip_hash = _dsha(self._ancestors[0])
+            mrkl = hashlib.sha256(f"offline-bench-prop-{self._height}".encode("ascii")).digest()
+            header = struct.pack("<i", 1) + tip_hash + mrkl + struct.pack("<II", 1700000100 + self._height, self.NEVER_WIN_NBITS)
+            job = {
+                "incomplete_header_bytes": _b64(header),
+                "target": 1,
+                "cert_version": 4,
+                "ancestor_headers": [_b64(a) for a in self._ancestors],
+            }
+            self._current = {
+                "network": self.network,
+                "pin": self.pin,
+                "model": self.model_rev,
+                "height": self._height + 1,
+                "job": job,
+                "longpoll": f"offline-{self._height}",
+                "issued_unix": time.time(),
+                "offline_benchmark": True,
+            }
+            self._last_rotate = ts
+        return self._current
+
+
+def offline_rotate_seconds_from_env() -> float:
+    raw = os.environ.get("MINER_OFFLINE_JOB_ROTATE_S", "").strip()
+    if not raw:
+        return 0.0
+    val = float(raw)
+    if not math.isfinite(val) or val < 0:
+        raise ValueError("MINER_OFFLINE_JOB_ROTATE_S must be finite and nonnegative")
+    return val
+
+
 class LiveFeedThread:
     """Streams live templates to feed_dir/issued.json and spawns an isolated prover on hits."""
+
+    OUTAGE_LOG_INTERVAL_S = 300.0
+    HEARTBEAT_WRITE_INTERVAL_S = 1.0
+    CANDIDATE_SCAN_INTERVAL_S = 1.0
 
     def __init__(
         self,
@@ -703,8 +777,9 @@ class LiveFeedThread:
         on_need_memory=None,
         auto_submit: bool = True,
         receipt_dir: Path | None = None,
-        poll_s: float = 3.0,
+        poll_s: float = 0.1,
         python_bin: str = sys.executable,
+        offline_rotate_s: float | None = None,
     ):
         self.feed_dir = Path(feed_dir)
         self.cand_root = Path(cand_root)
@@ -713,15 +788,34 @@ class LiveFeedThread:
         self.on_need_memory = on_need_memory
         self.auto_submit = bool(auto_submit)
         self.receipt_dir = Path(receipt_dir) if receipt_dir else self.feed_dir.parent
-        self.poll_s = poll_s
+        self.poll_s = float(poll_s)
+        if not math.isfinite(self.poll_s) or self.poll_s <= 0:
+            raise ValueError("poll_s must be finite and positive")
         self.python_bin = python_bin
         self.stop_evt = threading.Event()
-        self.ctx, self.gateway, self.node, self.payout, self.network, self.pin = load_local_node()
+        self.offline_rotate_s = (
+            offline_rotate_seconds_from_env() if offline_rotate_s is None else float(offline_rotate_s)
+        )
+        if not math.isfinite(self.offline_rotate_s) or self.offline_rotate_s < 0:
+            raise ValueError("offline_rotate_s must be finite and nonnegative")
         self.model_rev = (
             model_rev
             or os.environ.get("PEARL_MODEL_REV", "").strip()
             or DEFAULT_MODEL_LABELS[profile]
         )
+        if self.offline_rotate_s > 0:
+            self.network = os.environ.get("PEARL_NETWORK", "testnet2").strip() or "testnet2"
+            self.pin = os.environ.get("PEARL_PIN", DEFAULT_PIN).strip() or DEFAULT_PIN
+            self.offline_feeder = OfflineChainFeeder(
+                self.offline_rotate_s, network=self.network, pin=self.pin, model_rev=self.model_rev
+            )
+            self.ctx = self.node = None
+            self.payout = ""
+            self.gateway = SimpleNamespace(private_json=private_json)
+            self.auto_submit = False
+        else:
+            self.offline_feeder = None
+            self.ctx, self.gateway, self.node, self.payout, self.network, self.pin = load_local_node()
         self.feed_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.cand_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.receipt_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -730,6 +824,15 @@ class LiveFeedThread:
         self.old_template = None
         self.last_height = None
         self.last_target = None
+        self.stale_submissions = 0
+        self._outage_active = False
+        self._outage_started = 0.0
+        self._outage_last_log = 0.0
+        self._outage_errors = 0
+        self._outage_suppressed = 0
+        self._last_hb_ts = 0.0
+        self._last_hb_state = None
+        self._last_cand_scan = 0.0
         self._seen = set()
         self._lock = threading.Lock()
         self._thread = None
@@ -762,25 +865,107 @@ class LiveFeedThread:
         if allow_need_memory and not self.stop_evt.is_set() and mem_available_gib() < req_gib and self.on_need_memory is not None:
             self.on_need_memory()
 
+    def _log_outage(self, exc: Exception) -> None:
+        now = time.monotonic()
+        self._outage_errors += 1
+        if not self._outage_active:
+            self._outage_active = True
+            self._outage_started = now
+            self._outage_last_log = now
+            self._outage_suppressed = 0
+            print(
+                f"[live_solo_bridge] Node poll outage ({type(exc).__name__}); suppressing duplicates for 300s",
+                file=sys.stderr,
+                flush=True,
+            )
+        elif now - self._outage_last_log >= self.OUTAGE_LOG_INTERVAL_S:
+            print(
+                f"[live_solo_bridge] Node poll still failing ({type(exc).__name__}): "
+                f"errors={self._outage_errors} suppressed={self._outage_suppressed} "
+                f"duration_s={round(now - self._outage_started, 1)}",
+                file=sys.stderr,
+                flush=True,
+            )
+            self._outage_suppressed = 0
+            self._outage_last_log = now
+        else:
+            self._outage_suppressed += 1
+
+    def _log_recovery(self) -> None:
+        if not self._outage_active:
+            return
+        dur = round(time.monotonic() - self._outage_started, 1)
+        print(
+            f"[live_solo_bridge] Node poll recovered after {dur}s ({self._outage_errors} errors)",
+            file=sys.stderr,
+            flush=True,
+        )
+        self._outage_active = False
+        self._outage_started = 0.0
+        self._outage_last_log = 0.0
+        self._outage_errors = 0
+        self._outage_suppressed = 0
+
+    def _write_heartbeat_throttled(self, payload: dict, state_key: tuple, *, force: bool = False) -> None:
+        now = time.monotonic()
+        last_ts = getattr(self, "_last_hb_ts", 0.0)
+        last_state = getattr(self, "_last_hb_state", None)
+        if force or state_key != last_state or (now - last_ts) >= self.HEARTBEAT_WRITE_INTERVAL_S:
+            self.gateway.private_json(self.hb_path, payload)
+            self._last_hb_ts = now
+            self._last_hb_state = state_key
+
     def _poll_once(self, *, shutting_down: bool = False):
+        if getattr(self, "offline_feeder", None) is not None:
+            rec = self.offline_feeder.current_record()
+            header = base64.b64decode(rec["job"]["incomplete_header_bytes"], validate=True)
+            changed = self.old_template != rec["job"]
+            if changed:
+                self.gateway.private_json(self.issued_path, rec)
+                self.old_template = rec["job"]
+            hdr_sha = sha256_hex(header)
+            self._write_heartbeat_throttled(
+                {"ok": True, "height": rec["height"], "header_sha256": hdr_sha, "checked": time.time()},
+                (True, rec["height"], hdr_sha),
+                force=changed,
+            )
+            self.last_height = rec["height"]
+            self.last_target = int(rec["job"]["target"])
+            return
+
         try:
             fresh = self.gateway.live_template(self.node, self.payout, self.old_template)
-            if self.old_template is None or fresh.job != self.old_template.job:
+            changed = self.old_template is None or fresh.job != self.old_template.job
+            if changed:
                 self.gateway.private_json(
                     self.issued_path,
                     make_job_record(fresh, self.network, self.pin, self.model_rev),
                 )
-            self.gateway.private_json(
-                self.hb_path,
-                {"ok": True, "height": fresh.height, "header_sha256": sha256_hex(fresh.header), "checked": time.time()},
+            hdr_sha = sha256_hex(fresh.header)
+            self._write_heartbeat_throttled(
+                {"ok": True, "height": fresh.height, "header_sha256": hdr_sha, "checked": time.time()},
+                (True, fresh.height, hdr_sha),
+                force=changed,
             )
             self.old_template = fresh
             self.last_height = fresh.height
             self.last_target = int(fresh.job["target"])
+            if getattr(self, "_outage_active", False):
+                self._log_recovery()
         except Exception as exc:
-            self.gateway.private_json(
-                self.hb_path, {"ok": False, "error_type": type(exc).__name__, "checked": time.time()}
+            err_name = type(exc).__name__
+            self._write_heartbeat_throttled(
+                {"ok": False, "error_type": err_name, "checked": time.time()},
+                (False, err_name),
             )
+            if hasattr(self, "_outage_errors"):
+                self._log_outage(exc)
+
+        now = time.monotonic()
+        last_scan = getattr(self, "_last_cand_scan", 0.0)
+        if not shutting_down and (now - last_scan) < self.CANDIDATE_SCAN_INTERVAL_S:
+            return
+        self._last_cand_scan = now
 
         try:
             for plain in self.cand_root.rglob("winner.plain"):
@@ -843,7 +1028,8 @@ def main():
     pf.add_argument("--receipt-dir", default=os.environ.get("PEARL_STATE_DIR", "./state"))
     pf.add_argument("--profile", choices=tuple(PROFILE_SHAPES_NK), default="both")
     pf.add_argument("--model-rev", default=None)
-    pf.add_argument("--poll-s", type=float, default=3.0)
+    pf.add_argument("--poll-s", type=float, default=0.1)
+    pf.add_argument("--offline-rotate-s", type=float, default=None, help="Offline rotating benchmark interval (seconds, target=1)")
     pf.add_argument("--no-auto-submit", action="store_true")
 
     sub.add_parser("status", help="Query local node live template & difficulty")
@@ -877,6 +1063,7 @@ def main():
             auto_submit=(not ns.no_auto_submit),
             receipt_dir=Path(ns.receipt_dir),
             poll_s=ns.poll_s,
+            offline_rotate_s=ns.offline_rotate_s,
         )
         feeder.start()
         print(

@@ -189,6 +189,8 @@ def main():
 
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    from runtime_guards import limit_parallel_compiles
+    limit_parallel_compiles()
 
     import uvloop
     from vllm.entrypoints.openai import api_server

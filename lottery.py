@@ -117,6 +117,52 @@ def fold_cells(cell_bits: Sequence[int], h: int, w: int) -> bytes:
     return _RECORD.pack(*lanes)
 
 
+def decode_compact_target_u32(nbits: int) -> int:
+    """Decode a positive 32-bit compact nBits integer into a 256-bit target."""
+    if type(nbits) is not int or not 0 < nbits <= _U32:
+        raise ValueError("compact nBits must be a positive uint32")
+    exponent, mantissa = nbits >> 24, nbits & 0xFFFFFF
+    if not 1 <= exponent <= 33 or (mantissa & 0x800000) or not mantissa:
+        raise ValueError("invalid positive compact target")
+    if exponent <= 3:
+        target = mantissa >> (8 * (3 - exponent))
+    else:
+        shift = 8 * (exponent - 3)
+        if mantissa.bit_length() + shift > 256:
+            raise ValueError("compact target overflow")
+        target = mantissa << shift
+    if not 0 < target <= _U256:
+        raise ValueError("compact target out of range")
+    return target
+
+
+def encode_compact_target_ceil(target: int) -> int:
+    """Encode a positive 256-bit target to compact nBits, rounding up on fractional targets.
+
+    Exact round-trip for every valid compact target <= 0x207fffff (0x7fffff << 232),
+    clamping larger targets to 0x207fffff (which already saturates difficulty_bound for
+    every V4 geometry). For fractional VarDiff targets (<= 0x7fffff << 232), guarantees
+    decode_compact_target_u32(bits) >= target so nbits_override never falsely rejects shares.
+    """
+    if type(target) is not int or not 0 < target <= _U256:
+        raise ValueError("target must be a positive 256-bit integer")
+    max_compact = 0x7FFFFF << (8 * 29)
+    if target >= max_compact:
+        return 0x207FFFFF
+    size = (target.bit_length() + 7) // 8
+    if size <= 3:
+        mantissa = target << (8 * (3 - size))
+    else:
+        shift = 8 * (size - 3)
+        mantissa = (target + ((1 << shift) - 1)) >> shift
+    if mantissa >= 0x800000:
+        mantissa = (mantissa + 0xFF) >> 8
+        size += 1
+    if size > 32:
+        return 0x207FFFFF
+    return (size << 24) | mantissa
+
+
 def difficulty_bound(nbits: int, h: int, w: int, k: int) -> int:
     """Decode compact nBits and scale by the committed lottery work."""
     _check_tile(h, w)

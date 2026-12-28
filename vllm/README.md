@@ -48,7 +48,8 @@ vLLM v1 (ModelRunner V1 + V2) + Pearl V4 joint-mining extensions tuned for **NVI
 1. **`FULL_DECODE_ONLY` CUDA Graphs (`mode=0`, `[1..8]`) + 零同步 CPU Decode 快速跳过** — 消除逐 token decode 的 Python 与 GPU 同步开销。
 2. **SM121 无竞态 Autotune (`gb10_autotune.py`, `gb10_autotune_qwen4.py`)** — 强制 `tensor_hash_plus_stats(sync_loads=True)` 消除 `sm_121` 异步加载导致的 Merkle root 竞态（8 次复现 `1/8` 唯一），内置全形状实测最优 kernel 参数。
 3. **PTX `satfinite` 硬件不变量 (`check_prime=False`) + 25x 批处理 CPU 账本 (`worker_ledger_cpu.py`) + 零拷贝多窗口切片 (`worker_common.py`)** — 省去冗余 `a_prime` 显存扫描（`-8.85 GB/step`），直接将 `4096 -> 2048 -> 1024` 窗口切入预分配缓冲。
-4. **独立回环 RPC 喂块与即时 ZK 出块桥 (`live_solo_bridge.py`)** — 仅连本机回环 `pearld` RPC（`127.0.0.1` / `::1` / `localhost`），显式白名单 RPC 方法、校验 coinbase 收款地址与 `v4_cache.bin` 指纹（SHA-256 + BLAKE3），中奖后立即拉起独立 `Fp8Prover(Device.B200)` 子进程生成 ZK-STARK 证明并 `submitblock`（按 `K` 自动估算内存，支持 `testnet2` 与 `regtest`，亦兼容外部 `PEARL_GATEWAY_APP_DIR`）。
+4. **独立回环 RPC 喂块与即时 ZK 出块桥 (`live_solo_bridge.py`)** — 仅连本机回环 `pearld` RPC（`127.0.0.1` / `::1` / `localhost`），`0.1 s` 快速轮询与 `300 s` 断网日志去重，支持离线轮换压测（`MINER_OFFLINE_JOB_ROTATE_S`，`target=1`）；显式白名单 RPC 方法、校验 coinbase 收款地址与 `v4_cache.bin` 指纹（SHA-256 + BLAKE3），中奖后立即拉起独立 `Fp8Prover(Device.B200)` 子进程生成 ZK-STARK 证明并 `submitblock`（按 `K` 自动估算内存，支持 `testnet2` 与 `regtest`，亦兼容外部 `PEARL_GATEWAY_APP_DIR`）。
+5. **运行时稳定与显存守护 (`runtime_guards.py`, `async_b_staging.py`, `decode_pad_sm120.py`)** — 启动前按可用内存自动封顶 `MAX_JOBS` / `FLASHINFER_MAX_JOBS` 防编译 OOM；`30 s` OOM 熔断器（`DeviceCircuitBreaker`，自动安全回退原生推理并单探针恢复）；按架构分流 B 侧分批准备（`aarch64`/GB10 走 `gpu_staggered` 避免标量退化，`x86_64` 可走异步 `cpu_b`）；256 槽 `PinnedKeyRing`、1 MiB 子树按需校验点（`RetainedPlanarCommitment`）、异步中奖移交（`BackgroundWinHandover`）、MoE Ping-Pong + 冻结槽（`PEARL_MOE_FREEZE_SLOT=1`，再省 ~355 MiB 环缓存）与 SM120/SM121 decode 零干扰填充规划（仅填充当前激活专家，未激活专家严格保持 0 行）。
 
 ### `Qwen/Qwen3.8-27B-FP8` 专项优化
 - **`--batch 4102` (`4096 + max_num_seqs`)**: 避免 Mamba `1024`-block 对齐把混合 prefill 向下截断为 `3072`，稳定触发 `M=4096` Pearl GEMM（`60.1 TH/s`）。
@@ -280,5 +281,6 @@ python3 -B -m unittest discover -s tests -v
 - `serve_opt_vllm.py` / `launch_docker.py` / `worker_opt.py` / `gb10_autotune.py`: `Qwen3.8-27B-FP8` 服务端、只读 Docker 启动器、ModelRunner V1 worker 与 SM121 autotune 表。
 - `worker_common.py` / `fast_guard.py` / `fast_pipeline.py` / `worker_ledger_cpu.py`: 共享多窗口切片与 CPU decode 跳过、融合 Triton norm/SwiGLU 检查、零分配 `StageWorkspacePool`、批处理 CPU 账本。
 - `compact_b.py` / `finite_guard.py` / `guard_rows.py` / `guard_rows_kernel.py` / `pearl_forward.py` / `worker_rows.py` / `worker_mixed.py`: 共享 `CompactB` 缓存、行级有限性守卫、Pearl V4 运行时辅助与混合批次准入校验。
-- `live_solo_bridge.py`: 独立回环 `pearld` RPC 喂块、geometry 白名单校验（含 MoE `w13`）、ZK 证明与 `submitblock` 桥接器。
-- `tests/test_vllm_offline.py` / `.env.example` / `requirements.txt`: 离线自动化测试、环境变量模板与依赖清单。
+- `runtime_guards.py` / `async_b_staging.py` / `decode_pad_sm120.py`: 编译并发内存限流、OOM 熔断器、SM120 `activation_peel` 解锁、架构感知异步 B 侧准备、256 槽 `PinnedKeyRing`、1 MiB 子树按需校验点、异步中奖移交与 SM120/SM121 decode 填充规划。
+- `live_solo_bridge.py`: 独立回环 `pearld` RPC 喂块（含离线轮换压测与 300s 断网去重）、geometry 白名单校验（含 MoE `w13`）、ZK 证明与 `submitblock` 桥接器。
+- `tests/test_vllm_offline.py` / `tests/test_v099_vllm_upgrades.py` / `.env.example` / `requirements.txt`: 离线自动化测试、环境变量模板与依赖清单。

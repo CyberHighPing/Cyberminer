@@ -57,7 +57,7 @@ theorem stripRewrite_mag_nonzero (raw strip : UInt8) : (stripRewrite raw strip &
   unfold stripRewrite
   bv_decide
 
-/-- Pearl V4 v1.6.3 (`tau_pred = 16`, B200) Check 3 skip predicate (`jackpot_policy.rs` + PR #576). -/
+/-- Pearl V4 v1.6.3 (`tau_pred = 16`, B200) Check 3 skip predicate (`jackpot_policy.rs`, `SKIP_THRESHOLD_OFFSET = 45824`). -/
 def skipOffsetTau16 : Nat := 45824
 def skipOffsetTau32 : Nat := 45952
 

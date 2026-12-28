@@ -105,10 +105,28 @@ PEARL_TICKET_INLINE Word rotate_right(Word x) {
 }
 
 PEARL_TICKET_INLINE void mix(Word& a, Word& b, Word& c, Word& d, Word x, Word y) {
+#ifdef __CUDA_ARCH__
+    // Zero-bloat LEA.HI + parallel PRMT fusion: keeps exact 12-insn/G count
+    // (3-input IADD3 for a+b+x and a+b+y) while executing c+=rotr(t) (LEA.HI)
+    // in parallel with d=prmt(t) (PRMT) for rotations 16 and 8.
+    a = a + b + x;
+    const Word t0 = d ^ a;
+    c = c + __funnelshift_r(t0, t0, 16u);
+    d = __byte_perm(t0, t0, 0x1032u);
+    const Word u0 = b ^ c;
+    b = __funnelshift_r(u0, u0, 12u);
+    a = a + b + y;
+    const Word t1 = d ^ a;
+    c = c + __funnelshift_r(t1, t1, 8u);
+    d = __byte_perm(t1, t1, 0x0321u);
+    const Word u1 = b ^ c;
+    b = __funnelshift_r(u1, u1, 7u);
+#else
     a += b + x; d = rotate_right<16>(d ^ a);
     c += d;     b = rotate_right<12>(b ^ c);
     a += b + y; d = rotate_right<8>(d ^ a);
     c += d;     b = rotate_right<7>(b ^ c);
+#endif
 }
 
 // All schedule indices are compile-time constants. This keeps the 16 message

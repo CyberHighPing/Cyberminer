@@ -1,9 +1,10 @@
 {
-  "release_version": "v0.9.8",
+  "release_version": "v0.9.9",
   "network": "Pearl testnet2",
   "certificate_version": 4,
   "pinned_pearl_commit": "11956cb9",
   "upstream_pearl_v163_commit": "18ef9a0",
+  "upstream_pearl_fp8_scheme_commit": "eabaf83d",
   "metric": "Completed dense MACs / scan wall seconds / 1e12. One MAC counts once.",
   "units": {
     "th_s": "trillion dense MACs per second",
@@ -1509,6 +1510,27 @@
         "cpu_gemm_fold_verified": true,
         "tamper_negative_control_rejected": "3/3"
       }
+    ]
+  },
+  "rtx_5060_ti_8gb_v099_verified_ab": {
+    "driver": "615.71.09",
+    "gpu": "NVIDIA GeForce RTX 5060 Ti 8 GB",
+    "new_xids": 0,
+    "differential_bit_exact_vs_v098": {
+      "scan_paths_passed": 9,
+      "scan_paths_total": 9,
+      "proof_open_16x112_bytes": 336441,
+      "proof_open_16x96_bytes": 294521,
+      "proof_open_bit_exact_vs_v098": true
+    },
+    "pdl_default": "off (opt-in PEARL_W8_PDL=1; PDL=0 wins TH/W across crown/deep/sweet)",
+    "paired_2job_ab": [
+      {"tier": "crown_1740", "preset": "eco-l2b", "v099_th_s": 62.02, "v099_cnt_w": 37.59, "v099_th_per_w": 1.6497, "v098_th_s": 62.37, "v098_cnt_w": 37.53},
+      {"tier": "crown_1740", "preset": "eco-l2b-224", "v099_pdl0_th_s": 57.46, "v099_pdl0_cnt_w": 36.17, "v099_pdl0_th_per_w": 1.5889, "v099_pdl1_th_s": 57.47, "v099_pdl1_cnt_w": 36.31, "v098_th_s": 57.58, "v098_cnt_w": 36.18},
+      {"tier": "deep_2580", "preset": "eco-l2b-k2", "v099_th_s": 92.09, "v099_cnt_w": 90.82, "v099_tail_w": 90.52, "v099_th_per_w": 1.0140, "v098_th_s": 92.18, "v098_cnt_w": 92.29},
+      {"tier": "deep_2580", "preset": "eco-l2b-k2-224", "v099_pdl0_th_s": 85.10, "v099_pdl0_cnt_w": 83.07, "v099_pdl0_th_per_w": 1.0245, "v099_pdl1_th_s": 85.13, "v099_pdl1_cnt_w": 83.17, "v098_th_s": 85.19, "v098_cnt_w": 83.20},
+      {"tier": "sweet_2745", "preset": "eco-l2b-k2", "v099_th_s": 98.34, "v099_cnt_w": 101.59, "v099_th_per_w": 0.9679, "v098_th_s": 98.23, "v098_cnt_w": 101.14},
+      {"tier": "sweet_2745", "preset": "eco-l2b-k2-224", "v099_pdl0_th_s": 90.48, "v099_pdl0_cnt_w": 93.86, "v099_pdl0_th_per_w": 0.9639, "v099_pdl1_th_s": 90.59, "v099_pdl1_cnt_w": 94.07, "v098_th_s": 90.56, "v098_cnt_w": 93.96}
     ]
   },
   "vllm_gb10_dual_mining_doc": "vllm/README.md"

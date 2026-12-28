@@ -21,7 +21,7 @@ from oc_ctrl import (OverclockError, OverclockSession, add_overclock_arguments,
                      query_status as query_oc_status)
 
 BUILD = Path(__file__).resolve().parent / "build"
-VERSION = "v0.9.8"
+VERSION = "v0.9.9"
 
 
 class PublicArgumentParser(argparse.ArgumentParser):
@@ -37,11 +37,12 @@ def arguments(argv=None):
     bench = commands.add_parser("bench", help="measure complete dense synthetic scans on one visible GPU")
     bench.add_argument("--jobs", type=int, default=2, help="number of measured jobs after one warm-up")
     bench.add_argument("--quick", action="store_true", help="use one small complete window for a smoke test")
-    mine = commands.add_parser("mine", help="mine and submit verified proofs via a local V4 gateway")
-    mine.add_argument("--socket", required=True, type=Path, help="Unix socket of your configured gateway")
+    mine = commands.add_parser("mine", help="mine and submit verified proofs via a local V4 gateway (solo or pool mode)")
+    mine.add_argument("--socket", required=True, help="Unix socket path or loopback TCP endpoint (e.g. 127.0.0.1:8765) of your local V4 gateway")
     mine.add_argument("--work-dir", type=Path, default=Path("runs"), help="local directory for verified proofs and receipts")
     mine.add_argument("--native-dir", type=Path, help="directory containing the official pearl_mining extension")
     mine.add_argument("--attempts", type=int, default=0, help="maximum jobs, or zero to continue")
+    mine.add_argument("--poll-seconds", type=float, default=0.1, help="gateway polling interval in seconds (default: 0.1)")
     mine.add_argument("--ancestor-depth", type=int, choices=range(1,5), default=1)
     pool = commands.add_parser("pool", help="mine and submit shares to a Pearl V4 Stratum pool")
     pool.add_argument("--url", required=True, help="pool URL (stratum+tcp://host:port or stratum+ssl://host:port)")
@@ -82,7 +83,7 @@ def arguments(argv=None):
                         gpu_prover=BUILD/"pearl-fp8-open", persistent=True, native_dense=True, stream_b=True,
                         defer_filter=True, variant=FUSED_STREAM_VARIANT, k_per_pass=0, hit_capacity=4096,
                         rows_per_pass=STREAM_ROWS, cols_per_pass=STREAM_COLS, cpu_reference=False,
-                        native_full_reference=False, rpc_timeout=10.0, poll_seconds=2.0)
+                        native_full_reference=False, rpc_timeout=10.0, poll_seconds=0.1)
     args = parser.parse_args(argv)
     if args.command in ("oc-status", "telemetry"):
         args.overclock = None
@@ -109,6 +110,8 @@ def arguments(argv=None):
         parser.error("--jobs must be positive")
     if args.command in ("mine", "pool") and args.attempts<0:
         parser.error("--attempts must be nonnegative")
+    if args.command == "mine" and (not isinstance(args.poll_seconds, (int, float)) or not (0 < args.poll_seconds < 3600)):
+        parser.error("--poll-seconds must be finite and in (0, 3600)")
     if args.command=="pool":
         if args.max_shares<0:
             parser.error("--max-shares must be nonnegative")

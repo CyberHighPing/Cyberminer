@@ -45,15 +45,40 @@ inline const char* name(Mode m){
 inline bool saved_rows(Mode m){return m==Mode::stats||m==Mode::shared||m==Mode::shuffle||m==Mode::sharedvec||m==Mode::shufflevec||m==Mode::leaf||m==Mode::leafvec;}
 inline bool direct_b(Mode m){return saved_rows(m)&&m!=Mode::stats;}
 
-__device__ __forceinline__ void collect_word(Word x,int& sum,Word& lane_peaks){
+__device__ __forceinline__ void collect_word(Word x,int& sum,Word& lane_max,Word& lane_min){
     sum=__dp4a(static_cast<int>(x),static_cast<int>(x),sum);
-    lane_peaks=__vmaxu4(lane_peaks,__vabs4(x));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    Word lo, hi;
+    asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(lo) : "r"(x));
+    asm("prmt.b32 %0, %1, 0, 0xb3a2;" : "=r"(hi) : "r"(x));
+    asm("max.s16x2 %0, %1, %2;" : "=r"(lane_max) : "r"(lane_max), "r"(lo));
+    asm("max.s16x2 %0, %1, %2;" : "=r"(lane_max) : "r"(lane_max), "r"(hi));
+    asm("min.s16x2 %0, %1, %2;" : "=r"(lane_min) : "r"(lane_min), "r"(lo));
+    asm("min.s16x2 %0, %1, %2;" : "=r"(lane_min) : "r"(lane_min), "r"(hi));
+#else
+    const Word abs4 = __vabs4(x);
+    lane_max = __vmaxu4(lane_max, abs4);
+#endif
+}
+__device__ __forceinline__ Word finalize_s16x2_peak(Word lane_max, Word lane_min) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    const int p0 = int(std::int16_t(lane_max & 0xffffu));
+    const int p1 = int(std::int16_t(lane_max >> 16));
+    const int n0 = -int(std::int16_t(lane_min & 0xffffu));
+    const int n1 = -int(std::int16_t(lane_min >> 16));
+    return Word(max(max(p0, p1), max(n0, n1)));
+#else
+    (void)lane_min;
+    const Word a = max(lane_max & 255u, (lane_max >> 8) & 255u);
+    const Word b = max((lane_max >> 16) & 255u, lane_max >> 24);
+    return max(a, b);
+#endif
 }
 template<int Threads>
-__device__ __forceinline__ void finish_row(int sum,Word lane_peaks,int k,Row* row,Word* invalid){
+__device__ __forceinline__ void finish_row(int sum,Word lane_max,Word lane_min,int k,Row* row,Word* invalid){
     constexpr int warps=Threads/32;
     __shared__ Word warp_sums[warps],warp_peaks[warps];
-    Word peak=max(max(lane_peaks&255,(lane_peaks>>8)&255),max((lane_peaks>>16)&255,lane_peaks>>24));
+    Word peak=finalize_s16x2_peak(lane_max,lane_min);
     const int lane=threadIdx.x&31,warp=threadIdx.x/32;
 #pragma unroll
     for(int shift=16;shift;shift/=2){
@@ -77,7 +102,7 @@ template<bool Generate>
 __global__ void generate_and_measure_kernel(Byte* raw,int k,Side side,Digest seed,Size first,Row* rows,Word* invalid){
     constexpr int threads=256;
     const int row=blockIdx.x;const int units=k/32;
-    int sum=0;Word peak=0;
+    int sum=0;Word peak_max=0,peak_min=0;
     uint4* dest=reinterpret_cast<uint4*>(raw+size_t(row)*k);
     for(int i=threadIdx.x;i<units;i+=threads){
         Word v[8];
@@ -90,9 +115,9 @@ __global__ void generate_and_measure_kernel(Byte* raw,int k,Side side,Digest see
             v[0]=lo.x;v[1]=lo.y;v[2]=lo.z;v[3]=lo.w;v[4]=hi.x;v[5]=hi.y;v[6]=hi.z;v[7]=hi.w;
         }
 #pragma unroll
-        for(int j=0;j<8;j++)collect_word(v[j],sum,peak);
+        for(int j=0;j<8;j++)collect_word(v[j],sum,peak_max,peak_min);
     }
-    finish_row<threads>(sum,peak,k,rows+row,invalid);
+    finish_row<threads>(sum,peak_max,peak_min,k,rows+row,invalid);
 }
 template<bool Generate=true> inline cudaError_t generate_and_measure(Byte* data,size_t cap,const pearl_jobgen::Plan& p,
                  Side side,const Digest& seed,Size first,Size rows,Row* meta,Word* invalid,cudaStream_t stream){
@@ -121,7 +146,7 @@ __global__ void direct_b_leaves_kernel(Size leaves,Digest seed,Digest key,Digest
     const Word leaf_high=Word(index>>27);
     if(leaf_high!=prefix.counter_high)prefix=pearl_jobgen::raw_prefix(seed,operand,leaf_high);
 #endif  // PEARL_SCAN_INPUTS
-    Digest state=key;int sum=0;Word lane_peaks=0;
+    Digest state=key;int sum=0;Word lane_max=0,lane_min=0;
 #pragma unroll 1
     for(int b=0;b<16;b++){
         Word msg[16];const Size first=index*32+2*b;
@@ -140,12 +165,12 @@ __global__ void direct_b_leaves_kernel(Size leaves,Digest seed,Digest key,Digest
         }
 #endif
 #pragma unroll
-        for(int j=0;j<16;j++)collect_word(msg[j],sum,lane_peaks);
+        for(int j=0;j<16;j++)collect_word(msg[j],sum,lane_max,lane_min);
         const Word flags=16u|(b==0?1u:0u)|(b==15?2u:0u);
         pearl_jobgen::detail::compress<false>(state.words,msg,index,64,flags,state.words);
     }
     values[index]=state;
-    Word peak=max(max(lane_peaks&255,(lane_peaks>>8)&255),max((lane_peaks>>16)&255,lane_peaks>>24));
+    Word peak=finalize_s16x2_peak(lane_max,lane_min);
 #pragma unroll
     for(int d=LeafsPerRow/2;d;d/=2){
         sum+=__shfl_down_sync(active,sum,d,LeafsPerRow);
@@ -166,19 +191,19 @@ template<int Leaves,Side operand=Side::B> __global__ void grouped_b_leaves(Size 
     const auto active=__ballot_sync(0xffffffffu,used);
     if(!used)return;
     const Size index=row*Leaves+member;
-    Digest state=key;int sum=0;Word lane_peaks=0;
+    Digest state=key;int sum=0;Word lane_max=0,lane_min=0;
 #pragma unroll 1
     for(int b=0;b<16;b++){
         Word msg[16];const Size first=index*32+2*b;
         pearl_jobgen::raw_block(seed,operand,first,msg);
         pearl_jobgen::raw_block(seed,operand,first+1,msg+8);
 #pragma unroll
-        for(int j=0;j<16;j++)collect_word(msg[j],sum,lane_peaks);
+        for(int j=0;j<16;j++)collect_word(msg[j],sum,lane_max,lane_min);
         const Word flags=16u|(b==0?1u:0u)|(b==15?2u:0u);
         pearl_jobgen::detail::compress<false>(state.words,msg,index,64,flags,state.words);
     }
     values[index]=state;
-    Word peak=max(max(lane_peaks&255,(lane_peaks>>8)&255),max((lane_peaks>>16)&255,lane_peaks>>24));
+    Word peak=finalize_s16x2_peak(lane_max,lane_min);
 #pragma unroll
     for(int offset=16;offset;offset/=2){
         const int next_sum=__shfl_down_sync(active,sum,offset);
@@ -198,7 +223,7 @@ template<int Leaves,Side operand=Side::B> __global__ void multi_leaf_b_leaves(Si
     const int lane=threadIdx.x&31;
     const Size row=(Size(blockIdx.x)*blockDim.x+threadIdx.x)>>5;
     if(row>=rows)return;
-    int sum=0;Word lane_peaks=0;
+    int sum=0;Word lane_max=0,lane_min=0;
     for(int member=lane;member<Leaves;member+=32){
         const Size index=row*Leaves+member;
         Digest state=key;
@@ -208,13 +233,13 @@ template<int Leaves,Side operand=Side::B> __global__ void multi_leaf_b_leaves(Si
             pearl_jobgen::raw_block(seed,operand,first,msg);
             pearl_jobgen::raw_block(seed,operand,first+1,msg+8);
 #pragma unroll
-            for(int j=0;j<16;j++)collect_word(msg[j],sum,lane_peaks);
+            for(int j=0;j<16;j++)collect_word(msg[j],sum,lane_max,lane_min);
             const Word flags=16u|(b==0?1u:0u)|(b==15?2u:0u);
             pearl_jobgen::detail::compress<false>(state.words,msg,index,64,flags,state.words);
         }
         values[index]=state;
     }
-    Word peak=max(max(lane_peaks&255,(lane_peaks>>8)&255),max((lane_peaks>>16)&255,lane_peaks>>24));
+    Word peak=finalize_s16x2_peak(lane_max,lane_min);
 #pragma unroll
     for(int offset=16;offset;offset>>=1){
         sum+=__shfl_down_sync(0xffffffffu,sum,offset);
@@ -374,7 +399,7 @@ template<Source S,bool Vector=false> __global__ void mix_kernel(Byte* output,int
             const float low=__fmaf_rn(v[2*part],p[part].beta,__fmul_rn(p[part].alpha,float(raw.x)));
             const float high=__fmaf_rn(v[2*part+1],p[part].beta,__fmul_rn(p[part].alpha,float(raw.y)));
             const Word first_bits=__shfl_sync(0xffffffffu,__float_as_uint(low),lane&~1);
-            const std::uint16_t pair=finish_pair(low,high,((first_bits>>8)&127u)<112,p[part]);
+            const std::uint16_t pair=finish_pair(low,high,((~first_bits)&0x7000u)!=0u,p[part]);
             if constexpr(Vector)outgoing[part][j/2]|=Word(pair)<<(16*(j&1));
             else if(rr<rows)*reinterpret_cast<std::uint16_t*>(output+offset)=pair;
         }

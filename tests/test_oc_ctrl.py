@@ -396,6 +396,12 @@ class OverclockValidationTests(unittest.TestCase):
             def close(self): events.append(("close",))
 
         fake_rm = _FakeRm(dual_rail=False, rel_type=5)
+        orig_set_dctrl = fake_rm.set_domains_control
+        def _tracked_set_dctrl(data):
+            events.append(("rm_dctrl",))
+            return orig_set_dctrl(data)
+        fake_rm.set_domains_control = _tracked_set_dctrl
+        log_buf = StringIO()
         with mock.patch.object(sys, "platform", "linux"), \
              mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
              mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("615.71.09", (615, 71, 9))), \
@@ -404,11 +410,47 @@ class OverclockValidationTests(unittest.TestCase):
              mock.patch.object(oc_ctrl, "NvmlDevice", _FakeNvml), \
              mock.patch.object(oc_ctrl, "RmDevice", return_value=fake_rm), \
              mock.patch.object(oc_ctrl.time, "sleep", return_value=None):
-            with oc_ctrl.OverclockSession(args.overclock, device=args.device, log_stream=StringIO()):
+            with oc_ctrl.OverclockSession(args.overclock, device=args.device, log_stream=log_buf):
                 self.assertEqual(struct.unpack_from("<i", fake_rm.dctrl, oc_ctrl._DCTRL_HDR + 16)[0], -7500)
             rmock.assert_called_once_with(device=2)
         self.assertEqual(events[1:5], [("vf", 0), ("rgc",), ("lmc", 810), ("lgc", 2745)])
-        self.assertEqual(events[-5:], [("vf", 0), ("rgc",), ("rmc",), ("vf", 100), ("close",)])
+        # Safe restore order: zero VF offset BEFORE RM restore, then unlock clocks,
+        # and NEVER reapply positive prior VF offset onto an unlocked GPU clock!
+        self.assertEqual(events[-5:], [("vf", 0), ("rm_dctrl",), ("rgc",), ("rmc",), ("close",)])
+        self.assertIn("kept GPC VF offset at 0 MHz (prior +100 MHz)", log_buf.getvalue())
+
+    def test_restore_never_reapplies_vf_offset_after_mid_apply_clock_unlock(self):
+        args = fp8miner.arguments(["bench", "--eco-level", "deep", "--apply-clocks"])
+        events = []
+
+        class _FailingNvml:
+            def __init__(self, pci): events.append(("open", pci))
+            def get_clocks_and_offset(self): return {"gpc_mhz": 2580, "mem_mhz": 810, "gpc_vf_offset_mhz": 480}
+            def set_vf_offset(self, m): events.append(("vf", m))
+            def reset_locked_gpu_clock(self): events.append(("rgc",))
+            def set_locked_mem_clock(self, m): events.append(("lmc", m))
+            def set_locked_gpu_clock(self, m):
+                events.append(("lgc_fail", m))
+                raise oc_ctrl.OverclockError("simulated lgc failure after clock unlock")
+            def reset_locked_mem_clock(self): events.append(("rmc",))
+            def close(self): events.append(("close",))
+
+        fake_rm = _FakeRm(dual_rail=False, rel_type=5)
+        log_buf = StringIO()
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(oc_ctrl.os, "geteuid", return_value=0, create=True), \
+             mock.patch.object(oc_ctrl, "detect_driver_version", return_value=("615.71.09", (615, 71, 9))), \
+             mock.patch.object(oc_ctrl, "query_nvml_state", return_value={"gpc_mhz": 2580, "mem_mhz": 810, "gpc_vf_offset_mhz": 480}), \
+             mock.patch.object(oc_ctrl, "resolve_visible_gpu_proc", return_value=((0, 2, 0), 0, "Mock")), \
+             mock.patch.object(oc_ctrl, "NvmlDevice", _FailingNvml), \
+             mock.patch.object(oc_ctrl, "RmDevice", return_value=fake_rm), \
+             mock.patch.object(oc_ctrl.time, "sleep", return_value=None):
+            with self.assertRaises(oc_ctrl.OverclockError):
+                with oc_ctrl.OverclockSession(args.overclock, log_stream=log_buf):
+                    pass
+        self.assertNotIn(("vf", 480), events)
+        self.assertEqual(fake_rm.dctrl, fake_rm.orig_dctrl)
+        self.assertIn("kept GPC VF offset at 0 MHz (prior +480 MHz)", log_buf.getvalue())
 
     def test_raw_vcore_high_clock_pmu_vmin_guard(self):
         fake = _FakeRm(dual_rail=False, rel_type=5)

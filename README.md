@@ -1,4 +1,4 @@
-# Cyberminer v0.9.8
+# Cyberminer v0.9.9
 
 开源 Pearl V4 FP8 矿工 · **0% 开发费 · MIT 许可**  
 Open-source Pearl V4 FP8 miner · **0% developer fee · MIT licensed**
@@ -8,12 +8,12 @@ Open-source Pearl V4 FP8 miner · **0% developer fee · MIT licensed**
 ## 核心功能 / Features
 
 1. **RTX 5060 Ti 8 GB 纯挖矿**
-   - **全档位高能效**：提供静音省电（`37.4 W`）、低温低功耗（`82–93 W`）到满速破百 T（`100+ TH/s`）多套预设。
+   - **全档位高能效**：提供静音省电（`37.4 W`）、低温低功耗（`82–93 W`）到满速破百 T（`100+ TH/s`）多套预设；内置 SM120a 零冗余 BLAKE3 融合（`LEA.HI` + `PRMT`）、双倍占用噪声生成核与可选 Blackwell PDL 流水线。
    - **免 `root` 实时硬件监控**：终端实时显示算力、功耗、能效、核心温度、GDDR7 显存温度、风扇、频率与核心电压，支持 `fp8miner.py telemetry` 随时查看（`--no-telemetry` 可关）。
-   - **内置一键省电档 (`--eco-level`)**：可选 `1/mild` ~ `5/extreme` 节能档，退出自动还原频率与电压；默认不改动任何超频或风扇设置。
-   - **矿池与 Solo 开箱即用**：支持 Stratum V4 矿池（`tcp`/`ssl`/代理、自动压缩提交）与 Solo 本地网关。
+   - **内置一键省电档 (`--eco-level`)**：可选 `1/mild` ~ `5/extreme` 节能档，退出按安全逆序自动还原频率与电压（先清零 VF 偏置再还原域，不向未锁频核心重加正偏置）；默认不改动任何超频或风扇设置。
+   - **矿池与官方 Gateway 开箱即用**：支持 Stratum V4 矿池（`tcp`/`ssl`/代理、自动压缩、`clean_jobs` 即时切块、300 s 断网去重）与官方 `pearl-gateway` Solo / Pool 双模式（Unix socket / 本机回环 TCP、多份额提交、`nbits_override` 份额校验、`0.1 s` 快速轮询与算力上报）。
 2. **vLLM 大模型推理双挖 (`vllm/`)**
-   - 适用于 **NVIDIA GB10 (128 GB)**：在跑本地 Qwen 大模型聊天/编程/RAG 服务时顺手产出 Pearl V4 算力，长文本场景几乎不降速。
+   - 适用于 **NVIDIA GB10 (128 GB)** 与消费级 Blackwell (`sm_120`)：在跑本地 Qwen 大模型聊天/编程/RAG 服务时顺手产出 Pearl V4 算力，内置编译并发限流、30 s OOM 熔断保护、架构感知 B 侧准备、MoE 冻结槽省显存与离线轮换压测。
 
 ---
 
@@ -58,7 +58,7 @@ Open-source Pearl V4 FP8 miner · **0% developer fee · MIT licensed**
 
 ## 快速开始 / Quick Start
 
-从 [Releases](https://github.com/CyberHighPing/Cyberminer/releases) 下载 Linux 预编译包 `Cyberminer-v0.9.8-linux-x86_64.zip` 解压即可运行（矿池模式零第三方 Python 依赖）：
+从 [Releases](https://github.com/CyberHighPing/Cyberminer/releases) 下载 Linux 预编译包 `Cyberminer-v0.9.9-linux-x86_64.zip` 解压即可运行（矿池模式零第三方 Python 依赖）：
 
 ```sh
 # 1. 查看实时功耗、核心/GDDR7 显存温度与电压（免 root）

@@ -155,7 +155,22 @@ def main():
         **({"PEARL_NATIVE_DIR": "/native"} if ns.native_dir else {}),
         "PYTHONPATH": "/app:/opt" if ns.vllm_worker_dir else "/opt",
     }
-    for opt_key in ("PEARL_NETWORK", "PEARL_PIN", "PEARL_MODEL_REV", "PEARL_VERIFIER_SHA256", "PEARL_FROZEN_SHA256"):
+    for opt_key in (
+        "PEARL_NETWORK",
+        "PEARL_PIN",
+        "PEARL_MODEL_REV",
+        "PEARL_VERIFIER_SHA256",
+        "PEARL_FROZEN_SHA256",
+        "PEARL_VLLM_AFTER_HEIGHT",
+        "PEARL_ALLOW_SM120",
+        "PEARL_ASYNC_WIN_HANDOVER",
+        "PEARL_B_PREP_BACKEND",
+        "PEARL_RELEASE_ORIG_WEIGHTS",
+        "PEARL_MOE_FREEZE_SLOT",
+        "MINER_OFFLINE_JOB_ROTATE_S",
+        "MAX_JOBS",
+        "FLASHINFER_MAX_JOBS",
+    ):
         val = os.environ.get(opt_key, "").strip()
         if val:
             env[opt_key] = val

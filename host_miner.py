@@ -152,6 +152,20 @@ def prepare(args, directory):
                     nbits=nbits, seed_hex=seed.hex(), proposed_header_hex=header.hex(),
                     ancestor_headers_hex=[v.hex() for v in ancestors], hash_a=ha.hex(), hash_b=hb.hex(),
                     seed_a=seed_a.hex(), seed_b=seed_b.hex(), sha256=checksums)
+        share_target = getattr(args, "share_target", None)
+        if share_target is None and getattr(args, "job", None) is not None:
+            try:
+                job_doc = json.loads(Path(args.job).read_text(encoding="utf-8"))
+                if isinstance(job_doc, dict) and type(job_doc.get("share_target")) is int:
+                    share_target = job_doc["share_target"]
+            except (OSError, ValueError):
+                pass
+        if share_target is not None:
+            if type(share_target) is not int or not 0 < share_target < (1 << 256):
+                raise ValueError("share_target must be a positive 256-bit integer")
+            share_bound = min((1 << 256) - 1, share_target * min((1 << 32) - 1, h * w * k))
+            meta["share_bound_hex"] = share_bound.to_bytes(32, "little").hex()
+            meta["share_target_hex"] = f"{share_target:064x}"
         (stage / "job.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         stage.rename(directory)
     return meta
@@ -247,7 +261,10 @@ def ticket_records(directory, meta, folds_path):
             if witness_bytes(m, n, k, h, w, row, col) <= MAX_WITNESS:
                 yield idx, folded, digest
         return
-    bound = difficulty_bound(meta["nbits"], h, w, k)
+    if "share_bound_hex" in meta:
+        bound = int.from_bytes(bytes.fromhex(meta["share_bound_hex"]), "little")
+    else:
+        bound = difficulty_bound(meta["nbits"], h, w, k)
     key = jackpot_key(bytes.fromhex(meta["seed_a"]))
     expected = (m//h)*(n//w)
     if folds_path.stat().st_size != expected*64:
@@ -387,6 +404,10 @@ def finish(directory, folds_path, native_dir):
     keys = (labelled(b"key-A", header_bytes), labelled(b"key-B", ancestor_bytes[-1]))
     ta, tb = native_operands(pm, directory, meta, keys)
     hash_id = pm.HashId.Blake3Chunk1024
+    nbits_override = None
+    if meta.get("share_target_hex"):
+        from lottery import encode_compact_target_ceil
+        nbits_override = encode_compact_target_ceil(int(meta["share_target_hex"], 16))
     hits = 0
     for index, folded, digest in itertools.chain((first,), tickets):
         hits += 1
@@ -397,7 +418,13 @@ def finish(directory, folds_path, native_dir):
             values_a=open_rows(pm, ta[0], row, h, m, k), values_b=open_rows(pm, tb[0], col, w, n, k),
             scales_a=open_rows(pm, ta[1], row, h, m, k//4), scales_b=open_rows(pm, tb[1], col, w, n, k//4),
             moe=None, moe_witness=None, ancestor_chain=middle)
-        ok, message = pm.verify_plain_proof_for_cert_version(4, header, proof)
+        if nbits_override is not None:
+            try:
+                ok, message = pm.verify_plain_proof_for_cert_version(4, header, proof, nbits_override=nbits_override)
+            except TypeError as exc:
+                raise ValueError("the supplied pearl_mining verifier lacks nbits_override support for pool targets") from exc
+        else:
+            ok, message = pm.verify_plain_proof_for_cert_version(4, header, proof)
         if not ok:
             if str(message) == "The jackpot is not admissible":
                 continue
@@ -406,7 +433,13 @@ def finish(directory, folds_path, native_dir):
         encoded = proof.to_base64()
         raw = base64.b64decode(encoded, validate=True)
         decoded = pm.PlainProofV4.from_base64(encoded)
-        valid, replay = pm.verify_plain_proof_for_cert_version(4, header, decoded)
+        if nbits_override is not None:
+            try:
+                valid, replay = pm.verify_plain_proof_for_cert_version(4, header, decoded, nbits_override=nbits_override)
+            except TypeError as exc:
+                raise ValueError("the supplied pearl_mining verifier lacks nbits_override support for pool targets") from exc
+        else:
+            valid, replay = pm.verify_plain_proof_for_cert_version(4, header, decoded)
         if not valid:
             raise ValueError(f"serialized proof failed an independent replay: {replay}")
         name = f"tile-{index}.plain.bin"
@@ -517,7 +550,16 @@ def execute(args,worker=None):
         blob = args.proof.read_bytes()
         proof = pm.PlainProofV4.from_base64(base64.b64encode(blob).decode())
         header = pm.IncompleteBlockHeader.from_bytes(bytes.fromhex(meta["proposed_header_hex"]))
-        valid, detail = pm.verify_plain_proof_for_cert_version(4, header, proof)
+        share_target_hex = meta.get("share_target_hex")
+        if share_target_hex:
+            from lottery import encode_compact_target_ceil
+            nbits_ov = encode_compact_target_ceil(int(share_target_hex, 16))
+            try:
+                valid, detail = pm.verify_plain_proof_for_cert_version(4, header, proof, nbits_override=nbits_ov)
+            except TypeError as exc:
+                raise ValueError("pool-mode proof verification requires pearl_mining with nbits_override support") from exc
+        else:
+            valid, detail = pm.verify_plain_proof_for_cert_version(4, header, proof)
         if not valid:
             raise ValueError(f"official PlainProofV4 verification failed: {detail}")
         result = dict(status="plain_verified", sha256=hashlib.sha256(blob).hexdigest(),
@@ -528,8 +570,10 @@ def execute(args,worker=None):
     return 0
 
 
-def native_attempt(prep, args, directory, worker=None):
+def native_attempt(prep, args, directory, worker=None, *, cancel_file=None):
     from native_job import attempt
+    if cancel_file is not None:
+        return attempt(prep, args, directory, worker, cancel_file=cancel_file)
     return attempt(prep, args, directory, worker)
 
 

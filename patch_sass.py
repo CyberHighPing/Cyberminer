@@ -1,4 +1,4 @@
-"""v0.9.8 SM120a Native-Legal SASS Binary Patcher (CUTLASS-matched Rb.reuse + Generalized Safe-Span + optional BRA 0xea).
+"""SM120a Native-Legal SASS Binary Patcher (CUTLASS-matched Rb.reuse + Generalized Safe-Span + optional BRA 0xea).
 Upgrades over v0.8.3:
   1. Lookahead window extended from 7 -> 16 instructions to cover loop-entry & overlapped-epilogue Rb spans.
   2. Expanded SM120a safe-intervening opcode whitelist (proven native-legal by NVIDIA ptxas CUTLASS cubin):

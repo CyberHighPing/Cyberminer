@@ -219,7 +219,20 @@ def check_raw_context(directory, meta):
     plan = read_control(directory)
     roots = load_roots(plan, directory / "roots.bin")
     expected = plan.meta(roots)
-    if any(meta.get(name) != value for name, value in expected.items()):
+    for name, value in expected.items():
+        if meta.get(name) == value:
+            continue
+        if (
+            name == "share_target_hex"
+            and expected.get("share_bound_hex") == "ff" * 32
+            and meta.get("share_bound_hex") == "ff" * 32
+            and isinstance(meta.get(name), str)
+            and len(meta[name]) == 64
+        ):
+            _, _, k, h, w = plan.dims
+            scale = min((1 << 32) - 1, h * w * k)
+            if int(meta[name], 16) * scale >= (1 << 256) - 1:
+                continue
         raise ValueError("raw-row proof metadata differs from the committed GPU job")
     return plan
 
@@ -260,7 +273,7 @@ def encode_global_rows(codes, side, first, e_seed, seed_b):
     return encoded
 
 
-def proof_for_output(plan, roots, hits, directory, native_dir, *, checked_count, full_reference=False, gpu_prover=None, env=None, prover_env=None, operand_mode="stock"):
+def proof_for_output(plan, roots, hits, directory, native_dir, *, checked_count, full_reference=False, gpu_prover=None, env=None, prover_env=None, operand_mode="stock", device=None):
     """Skip host operand generation until a checked, witness-eligible record exists."""
     mode = normalize_operand_mode(operand_mode)
     meta = plan.meta(roots)
@@ -279,7 +292,7 @@ def proof_for_output(plan, roots, hits, directory, native_dir, *, checked_count,
         from gpu_proof import prove_candidates
         if not full_reference:pretty(directory/"job.json",dict(meta,proof_inputs="gpu_prover"))
         return prove_candidates(plan,roots,hits,directory,Path(gpu_prover),native_dir,
-                                full_reference=full_reference,env=env if env is not None else prover_env,operand_mode=mode)
+                                full_reference=full_reference,env=env if env is not None else prover_env,operand_mode=mode,device=device)
     if not full_reference:
         hashes = {}
         regenerated, pieces = expected_roots(plan, directory, hashes, operand_mode=mode)
@@ -293,21 +306,60 @@ def proof_for_output(plan, roots, hits, directory, native_dir, *, checked_count,
     return verified
 
 
-def attempt(prep, args, directory, worker=None):
+def attempt(prep, args, directory, worker=None, *, cancel_file=None):
     """Prepare a job, scan it and open eligible tickets using the same checked outputs."""
     if not args.scanner or getattr(args, "cpu_reference", False):
         raise ValueError("--native-dense requires a GPU scanner")
     header, ancestors, _ = host.headers(prep)
+    share_target = getattr(prep, "share_target", None)
+    if share_target is None and getattr(prep, "job", None):
+        try:
+            ext = json.loads(Path(prep.job).read_text(encoding="utf-8"))
+            if isinstance(ext, dict) and type(ext.get("share_target")) is int:
+                share_target = ext["share_target"]
+        except (OSError, ValueError):
+            pass
     h, w = map(int, prep.tile.lower().split("x"))
     plan = Plan((prep.m, prep.n, prep.k, h, w), bytes.fromhex(prep.seed) if prep.seed else secrets.token_bytes(32),
-                header, tuple(ancestors))
+                header, tuple(ancestors), share_target=share_target)
 
     def launch(stage):
         display = getattr(args, "rate_display", None)
         if display is not None:
             display.phase("scanning")
             scan_start = time.perf_counter()
-        roots, count, report = scan_plan(plan, args, stage, worker)
+        if cancel_file is not None:
+            roots, count, report = scan_plan(plan, args, stage, worker, cancel_file=cancel_file)
+        else:
+            roots, count, report = scan_plan(plan, args, stage, worker)
+        total_tiles = (prep.m // h) * (prep.n // w)
+        if isinstance(report, dict) and report.get("aborted") is True:
+            raw_tiles = report.get("tiles", 0)
+            scanned_tiles = raw_tiles if type(raw_tiles) is int and 0 <= raw_tiles <= total_tiles else 0
+            scanned_macs = scanned_tiles * h * w * prep.k
+            if display is not None and scanned_tiles > 0:
+                end = time.perf_counter()
+                display.completed(scanned_macs, end - scan_start, end, "job changed")
+            outcome = {
+                "status": "aborted_new_job",
+                "aborted": True,
+                "tickets": total_tiles,
+                "scanned_tiles": scanned_tiles,
+                "hits_checked": 0,
+                "threshold_hits": 0,
+                "cpu_recomputed_roots": False,
+            }
+            if getattr(args, "stream_b", False):
+                outcome.update(
+                    streamed_b=False,
+                    dense_macs=scanned_macs,
+                    covered_windows=0,
+                    scan_wall_s=report.get("scan_wall_s", 0.0),
+                    scan_equivalent_th_s=report.get("scan_equivalent_th_s", 0.0),
+                )
+                if getattr(args, "fast_profile", False):
+                    outcome["streamed_a"] = True
+            return outcome
         if display is not None:
             end = time.perf_counter()
             display.completed(prep.m*prep.n*prep.k, end-scan_start, end,
@@ -319,7 +371,8 @@ def attempt(prep, args, directory, worker=None):
             print(json.dumps(report), flush=True)
         outcome = proof_for_output(plan, roots, stage/"hits.phits", stage, args.native_dir, checked_count=count,
                                    full_reference=getattr(args,"native_full_reference",False),gpu_prover=getattr(args,"gpu_prover",None),
-                                   env=scanner_environment(args),operand_mode=preset_operand_mode(args))
+                                   env=scanner_environment(args),operand_mode=preset_operand_mode(args),
+                                   device=getattr(args, "device", None))
         outcome["threshold_hits"] = count
         if getattr(args,"stream_b",False):
             outcome.update(streamed_b=report["streamed_b"],dense_macs=prep.m*prep.n*prep.k,covered_windows=report["passes"],

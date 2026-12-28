@@ -1,6 +1,6 @@
 #pragma once
 
-// v0.9.8 8-Warp 256x224 (REG:255, 16x112 legal Pearl V4 tickets) L2-resident-B SM120a engine.
+// v0.9.9 8-Warp 256x224 (REG:255, 16x112 legal Pearl V4 tickets) L2-resident-B SM120a engine.
 // 3-stage zero-contention micro-pipeline per strip (same CUDA stream, zero sync_buf spin-polling):
 //   1. prep_a_strip_w8_lds128 : 288-warp (36 SM x 8 warp) L2::evict_last frag128 A-strip producer (0 spills).
 //   2. scan_wide_l2b_w8_224   : Pure 256-thread (8-warp, no setmaxnreg) quad-locked PTX GEMM + 16x112 fold
@@ -282,7 +282,7 @@ __device__ __forceinline__ void w8_step_k64_224(
 }
 
 // Stage 1: 4-CTA/SM (1152-warp, 100% occupancy) rg-outer L2::evict_last frag128 A-strip producer (0 spills).
-template<bool CachedEa>
+template<bool CachedEa, bool UsePdl = false>
 __global__ __launch_bounds__(256, 4) void prep_a_strip_w8_lds128(
         const __grid_constant__ L2bArgs la, int s, int k) {
     const int cta = int(blockIdx.x);
@@ -302,8 +302,18 @@ __global__ __launch_bounds__(256, 4) void prep_a_strip_w8_lds128(
     const int w_beg = (wid * total_cb) / num_warps;
     const int w_end = ((wid + 1) * total_cb) / num_warps;
 
-    const Word swar_add4 = (128u - Word(la.r_uni.threshold)) * 0x01010101u;
+    const Word swar_thr_lo = Word(la.r_uni.threshold) * 0x00000101u;
+    const Word swar_thr_hi = Word(la.r_uni.threshold) * 0x01010000u;
     const Word swar_rep4 = (Word(la.r_uni.strip) | 1u) * 0x01010101u;
+
+    if constexpr (UsePdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        if (s > 0) {
+            asm volatile("griddepcontrol.wait;" ::: "memory");
+        }
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+    }
 
 #pragma unroll 1
     for (int cur = w_beg; cur < w_end; ) {
@@ -335,14 +345,13 @@ __global__ __launch_bounds__(256, 4) void prep_a_strip_w8_lds128(
             Word foff = Word(col0_base + (lane >> 2)) * 32u + Word(q * 4);
             auto finish_quad_e = [&](unsigned short e0, bool st0, unsigned short e1, bool st1) __attribute__((always_inline)) -> Word {
                 const Word quad = __byte_perm(Word(e0), Word(e1), 0x5410u);
-                const Word mags = quad & 0x7f7f7f7fu;
-                Word ge4;
-                asm("prmt.b32 %0,%1,0,0xba98;" : "=r"(ge4) : "r"(mags + swar_add4));
-                const Word smask = (st0 ? 0x0000ffffu : 0u) | (st1 ? 0xffff0000u : 0u);
-                const Word mask4 = (~ge4) & smask;
+                const Word cm = (st0 ? swar_thr_lo : 0u) | (st1 ? swar_thr_hi : 0u);
+                const Word diff = (quad | 0x80808080u) - cm;
+                Word keep4;
+                asm("prmt.b32 %0,%1,0,0xba98;" : "=r"(keep4) : "r"(diff));
                 const Word repl4 = (quad & 0x87878787u) | swar_rep4;
                 Word out4;
-                asm("lop3.b32 %0,%1,%2,%3,0xd8;" : "=r"(out4) : "r"(quad), "r"(repl4), "r"(mask4));
+                asm("lop3.b32 %0,%1,%2,%3,0xd8;" : "=r"(out4) : "r"(repl4), "r"(quad), "r"(keep4));
                 return out4;
             };
             auto do_quad = [&](int col_g, Word& out_r0, Word& out_r1) __attribute__((always_inline)) {
@@ -363,11 +372,11 @@ __global__ __launch_bounds__(256, 4) void prep_a_strip_w8_lds128(
                     const float2 ar0 = analytic_fast::g_arow_a[unsigned(col_g >> 1) + unsigned(q)];
                     const float lo0 = __fmaf_rn(v0, la.r_uni.beta, ar0.x), hi0 = __fmaf_rn(v1, la.r_uni.beta, ar0.y);
                     const Word fb0 = __shfl_sync(0xffffffffu, __float_as_uint(lo0), lane & ~1);
-                    st0a = ((fb0 >> 8) & 127u) < 112;
+                    st0a = ((~fb0) & 0x7000u) != 0u;
                     asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(e0a) : "f"(hi0), "f"(lo0));
                     const float lo1 = __fmaf_rn(v2, la.r_uni.beta, ar0.x), hi1 = __fmaf_rn(v3, la.r_uni.beta, ar0.y);
                     const Word fb1 = __shfl_sync(0xffffffffu, __float_as_uint(lo1), lane & ~1);
-                    st1a = ((fb1 >> 8) & 127u) < 112;
+                    st1a = ((~fb1) & 0x7000u) != 0u;
                     asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(e1a) : "f"(hi1), "f"(lo1));
                 }
                 {
@@ -382,11 +391,11 @@ __global__ __launch_bounds__(256, 4) void prep_a_strip_w8_lds128(
                     const float2 ar1 = analytic_fast::g_arow_a[unsigned((col_g + 8) >> 1) + unsigned(q)];
                     const float lo0 = __fmaf_rn(v0, la.r_uni.beta, ar1.x), hi0 = __fmaf_rn(v1, la.r_uni.beta, ar1.y);
                     const Word fb0 = __shfl_sync(0xffffffffu, __float_as_uint(lo0), lane & ~1);
-                    st0b = ((fb0 >> 8) & 127u) < 112;
+                    st0b = ((~fb0) & 0x7000u) != 0u;
                     asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(e0b) : "f"(hi0), "f"(lo0));
                     const float lo1 = __fmaf_rn(v2, la.r_uni.beta, ar1.x), hi1 = __fmaf_rn(v3, la.r_uni.beta, ar1.y);
                     const Word fb1 = __shfl_sync(0xffffffffu, __float_as_uint(lo1), lane & ~1);
-                    st1b = ((fb1 >> 8) & 127u) < 112;
+                    st1b = ((~fb1) & 0x7000u) != 0u;
                     asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(e1b) : "f"(hi1), "f"(lo1));
                 }
                 out_r0 = finish_quad_e(e0a, st0a, e0b, st0b);
@@ -496,7 +505,7 @@ __device__ __forceinline__ void w8_fold_16x112_to_global(
 
 // Stage 2: Pure 256-thread (8-warp, REG:255) 256x224 GEMM + 16x112 canonical fold.
 // Precomputed s_tma[32]/s_fold_base[32] eliminates ALL __syncthreads() and w8_map_tile inside the tile loop!
-template<int S, int KSteps>
+template<int S, int KSteps, bool UsePdl = false>
 __global__ __launch_bounds__(256, 1) void scan_wide_l2b_w8_224(
         const Byte* __restrict__ a_strip,
         const Byte* __restrict__ b_panel,
@@ -545,6 +554,12 @@ __global__ __launch_bounds__(256, 1) void scan_wide_l2b_w8_224(
     const w8_u32 r0       = w8_sh_addr_u(ring);
     const w8_u32 r0_a_u   = r0 + w8_u32((warp_u >> 1) * 64 * 64);
     const w8_u32 r0_b_u   = r0 + A_BYTES + w8_u32((warp_u & 1) * 112 * 64);
+
+    if constexpr (UsePdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+    }
 
     if (warp_u == 0 && w8_elect_one()) {
         const w8_u8* ap = s_tma_a[0];
@@ -642,6 +657,13 @@ __global__ __launch_bounds__(256, 1) void scan_wide_l2b_w8_224(
             ph = __shfl_sync(0xffffffffu, ph ^ 1, 0);
         }
 
+        if constexpr (UsePdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+            if (t + 1 == n_tiles_u) {
+                asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+            }
+#endif
+        }
         w8_fold_16x112_to_global(acc, s_fold_base + t, &s_fold_stride);
     }
 }

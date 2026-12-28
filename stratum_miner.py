@@ -34,6 +34,7 @@ from urllib.parse import unquote, urlsplit
 from cuda_worker import (add_geometry_options, add_native_options, add_scan_options,
                          preset_operand_mode, scanner_environment, scanner_session,
                          validate_stream_request)
+from lottery import encode_compact_target_ceil
 from native_scan import (CHUNK, MAX_WITNESS, Plan, check_headers, parameters,
                          scan_plan, witness_bytes)
 import sparse_tickets as sparse
@@ -80,7 +81,7 @@ def decode_compact_target(value: str | int) -> int:
     if not 0 < bits <= 0xFFFFFFFF:
         raise ValueError("compact share_bits out of range")
     exponent, mantissa = bits >> 24, bits & 0xFFFFFF
-    if not exponent or (mantissa & 0x800000) or not mantissa:
+    if not 1 <= exponent <= 33 or (mantissa & 0x800000) or not mantissa:
         raise ValueError("non-positive compact share_bits")
     if exponent <= 3:
         target = mantissa >> (8 * (3 - exponent))
@@ -286,6 +287,8 @@ class PoolJob:
     share_target: int
     share_bits: str | None = None
     difficulty: float | None = None
+    clean_jobs: bool = False
+    clean_epoch: int = 0
 
     @property
     def prev_hash(self) -> bytes:
@@ -293,6 +296,16 @@ class PoolJob:
 
     def same_tip(self, other: PoolJob | None) -> bool:
         return other is not None and self.height == other.height and self.prev_hash == other.prev_hash
+
+    def is_superseded_by(self, other: PoolJob | None) -> bool:
+        """True when a newer notify invalidates in-flight work for this job."""
+        if other is None:
+            return True
+        if not self.same_tip(other):
+            return True
+        if other.clean_epoch > self.clean_epoch:
+            return True
+        return bool(other.clean_jobs and other.job_id != self.job_id)
 
     @classmethod
     def from_notify(cls, params: object) -> PoolJob:
@@ -337,7 +350,8 @@ class PoolJob:
         difficulty: float | None = None
         if type(diff_val) in (int, float) and math.isfinite(diff_val) and diff_val > 0:
             difficulty = float(diff_val)
-        return cls(job_id, height, header, ancestors, share_target, share_bits_str, difficulty)
+        clean_jobs = bool(params.get("clean_jobs", False))
+        return cls(job_id, height, header, ancestors, share_target, share_bits_str, difficulty, clean_jobs)
 
 
 def _opening_wire_limit(rows: int, first: int, opened: int, stride: int) -> int:
@@ -471,6 +485,7 @@ class StratumClient:
         self._pending: dict[int, queue.Queue] = {}
         self._latest_job: PoolJob | None = None
         self._pending_target: int | None = None
+        self._clean_epoch = 0
         self._tip_callback = None
 
     def set_tip_callback(self, callback) -> None:
@@ -486,6 +501,7 @@ class StratumClient:
             self._closed_err = None
             self._latest_job = None
             self._pending_target = None
+            self._clean_epoch = 0
         sock, leftover = self._connector(
             self.host, self.port, use_tls=self.use_tls, proxy_url=self.proxy_url, timeout=self.timeout
         )
@@ -544,15 +560,18 @@ class StratumClient:
             job = PoolJob.from_notify(msg.get("params"))
             cb = None
             with self._lock:
-                if self._pending_target is not None:
-                    job = PoolJob(
-                        job.job_id, job.height, job.header, job.ancestors,
-                        self._pending_target, job.share_bits, job.difficulty,
-                    )
-                    self._pending_target = None
                 prev = self._latest_job
+                if prev is not None and (not prev.same_tip(job) or (job.clean_jobs and job.job_id != prev.job_id)):
+                    self._clean_epoch += 1
+                target_val = self._pending_target if self._pending_target is not None else job.share_target
+                self._pending_target = None
+                job = PoolJob(
+                    job.job_id, job.height, job.header, job.ancestors,
+                    target_val, job.share_bits, job.difficulty, job.clean_jobs,
+                    self._clean_epoch,
+                )
                 self._latest_job = job
-                if prev is not None and not job.same_tip(prev):
+                if prev is not None and prev.is_superseded_by(job):
                     cb = self._tip_callback
             self._job_ready.set()
             if cb is not None:
@@ -574,7 +593,8 @@ class StratumClient:
                         if cur is not None:
                             self._latest_job = PoolJob(
                                 cur.job_id, cur.height, cur.header, cur.ancestors,
-                                new_target, cur.share_bits, cur.difficulty,
+                                new_target, cur.share_bits, cur.difficulty, cur.clean_jobs,
+                                cur.clean_epoch,
                             )
                         else:
                             self._pending_target = new_target
@@ -669,10 +689,22 @@ class StratumClient:
         self._fail_pending(ConnectionError("Stratum session closed"))
 
 
-def _local_verify(pm, header_bytes: bytes, raw: bytes) -> tuple[bool, str]:
+def _local_verify(pm, header_bytes: bytes, raw: bytes, *,
+                  share_target: int | None = None, share_bits: str | None = None) -> tuple[bool, str]:
     header = pm.IncompleteBlockHeader.from_bytes(header_bytes)
     proof = pm.PlainProofV4.from_base64(base64.b64encode(raw).decode("ascii"))
-    ok, detail = pm.verify_plain_proof_for_cert_version(4, header, proof)
+    nbits_override: int | None = None
+    if share_target is not None:
+        nbits_override = encode_compact_target_ceil(share_target)
+    elif share_bits is not None:
+        nbits_override = encode_compact_target_ceil(decode_compact_target(share_bits))
+    if nbits_override is not None:
+        try:
+            ok, detail = pm.verify_plain_proof_for_cert_version(4, header, proof, nbits_override=nbits_override)
+        except TypeError as exc:
+            raise ValueError("the supplied pearl_mining verifier lacks nbits_override support for pool targets") from exc
+    else:
+        ok, detail = pm.verify_plain_proof_for_cert_version(4, header, proof)
     return bool(ok), str(detail)
 
 
@@ -721,7 +753,7 @@ def scan_and_submit_once(args, client: StratumClient, job: PoolJob, attempt: int
             cur = client.latest_job()
         except ConnectionError:
             raise
-        if not cur.same_tip(job):
+        if job.is_superseded_by(cur):
             stale += 1
             return "stop_stale"
         try:
@@ -747,7 +779,8 @@ def scan_and_submit_once(args, client: StratumClient, job: PoolJob, attempt: int
             duplicate += 1
             return "continue"
         if pm is not None:
-            ok, detail = _local_verify(pm, job.header, raw)
+            ok, detail = _local_verify(pm, job.header, raw,
+                                       share_target=job.share_target, share_bits=job.share_bits)
             if not ok:
                 if detail == "The jackpot is not admissible":
                     inadmissible += 1
@@ -805,7 +838,7 @@ def scan_and_submit_once(args, client: StratumClient, job: PoolJob, attempt: int
                         pass
 
             def on_tip_event(new_job: PoolJob | None) -> None:
-                if new_job is None or not new_job.same_tip(job):
+                if new_job is None or job.is_superseded_by(new_job):
                     stop_submit.set()
                     trigger_cancel(is_tip=new_job is not None)
 
@@ -844,8 +877,9 @@ def scan_and_submit_once(args, client: StratumClient, job: PoolJob, attempt: int
                     set_cb(on_tip_event)
                 # Close the race window if the tip switched before callback registration.
                 try:
-                    if not client.latest_job().same_tip(job):
-                        on_tip_event(client.latest_job())
+                    latest = client.latest_job()
+                    if job.is_superseded_by(latest):
+                        on_tip_event(latest)
                 except ConnectionError:
                     stop_submit.set()
                     trigger_cancel(is_tip=False)
@@ -894,7 +928,7 @@ def scan_and_submit_once(args, client: StratumClient, job: PoolJob, attempt: int
             meta = plan.meta(roots)
             if count:
                 cur = client.latest_job()
-                if not cur.same_tip(job):
+                if job.is_superseded_by(cur):
                     stale += count
                 else:
                     hits_path = stage / "hits.phits"
@@ -946,11 +980,50 @@ def run_pool(args, client: StratumClient, worker, *, pm=None, sleep_fn=time.slee
     seen_shares: set[tuple[str, str]] = set()
     backoff = DEFAULT_BACKOFF_INITIAL
     connected = False
+    outage_active = False
+    outage_started = 0.0
+    outage_last_log = 0.0
+    outage_errors = 0
+    outage_suppressed = 0
     display = getattr(args, "rate_display", None)
     max_attempts = getattr(args, "attempts", 0)
     max_shares = getattr(args, "max_shares", 0)
     owned_worker = None
     cur_worker = worker
+
+    def _note_outage():
+        nonlocal outage_active, outage_started, outage_last_log, outage_errors, outage_suppressed
+        now = time.monotonic()
+        outage_errors += 1
+        if not outage_active:
+            outage_active = True
+            outage_started = now
+            outage_last_log = now
+            outage_suppressed = 0
+            print(json.dumps({"event": "pool_disconnected", "errors": outage_errors}), file=sys.stderr, flush=True)
+        elif now - outage_last_log >= 300.0:
+            print(json.dumps({"event": "pool_disconnected", "errors": outage_errors,
+                              "suppressed": outage_suppressed,
+                              "outage_duration_s": round(now - outage_started, 1)}),
+                  file=sys.stderr, flush=True)
+            outage_suppressed = 0
+            outage_last_log = now
+        else:
+            outage_suppressed += 1
+
+    def _note_recovery():
+        nonlocal outage_active, outage_started, outage_last_log, outage_errors, outage_suppressed
+        if not outage_active:
+            return
+        print(json.dumps({"event": "pool_reconnected",
+                          "outage_duration_s": round(time.monotonic() - outage_started, 1),
+                          "total_errors": outage_errors}),
+              file=sys.stderr, flush=True)
+        outage_active = False
+        outage_started = 0.0
+        outage_last_log = 0.0
+        outage_errors = 0
+        outage_suppressed = 0
 
     def ensure_worker():
         nonlocal cur_worker, owned_worker
@@ -970,6 +1043,7 @@ def run_pool(args, client: StratumClient, worker, *, pm=None, sleep_fn=time.slee
                     client.connect()
                     connected = True
                     backoff = DEFAULT_BACKOFF_INITIAL
+                    _note_recovery()
                 except StratumError:
                     raise
                 except (OSError, TimeoutError, ValueError):
@@ -977,6 +1051,7 @@ def run_pool(args, client: StratumClient, worker, *, pm=None, sleep_fn=time.slee
                         raise
                     if display is not None:
                         display.phase("reconnecting")
+                    _note_outage()
                     sleep_fn(backoff)
                     backoff = min(DEFAULT_BACKOFF_MAX, backoff * 2.0)
                     continue
@@ -998,6 +1073,7 @@ def run_pool(args, client: StratumClient, worker, *, pm=None, sleep_fn=time.slee
                     raise
                 if display is not None:
                     display.phase("reconnecting")
+                _note_outage()
                 sleep_fn(backoff)
                 backoff = min(DEFAULT_BACKOFF_MAX, backoff * 2.0)
                 continue

@@ -171,7 +171,7 @@ class EcoLevelSpec:
     core_offset_mhz: int
 
 
-# Cyberminer v0.9.8 RTX 5060 Ti silicon-verified built-in power-save tiers (R615.71.09).
+# Cyberminer v0.9.9 RTX 5060 Ti silicon-verified built-in power-save tiers (R615.71.09).
 ECO_LEVELS: dict[str, EcoLevelSpec] = {
     "mild": EcoLevelSpec(
         level=1,
@@ -1292,6 +1292,7 @@ class OverclockSession:
         self._clocks_applied = False
         self._mem_locked = False
         self._core_locked = False
+        self._core_clock_unlocked = False
         self._orig_vf_offset: int | None = None
         self._dom_mask = 0
         self._orig_dctrl: bytes | None = None
@@ -1333,7 +1334,7 @@ class OverclockSession:
             if eff_rm_cfg is not None:
                 self._rm = RmDevice(pci, minor)
                 self._apply_rm(eff_rm_cfg)
-        except Exception:
+        except BaseException:
             self.restore()
             raise
         return self
@@ -1353,11 +1354,12 @@ class OverclockSession:
         applied: list[str] = []
         # Strict safe order: zero VF offset -> unlock core -> lock mem -> lock core -> ramp VF offset
         if cfg.core_offset_mhz is not None or cfg.lock_core_mhz is not None or cfg.lock_mem_mhz is not None:
+            self._clocks_applied = True
             if self._orig_vf_offset not in (None, 0):
                 self._nvml.set_vf_offset(0)
                 time.sleep(0.08)
-            self._clocks_applied = True
         if cfg.lock_core_mhz is not None:
+            self._core_clock_unlocked = True
             self._nvml.reset_locked_gpu_clock()
             time.sleep(0.05)
         if cfg.lock_mem_mhz is not None:
@@ -1529,63 +1531,86 @@ class OverclockSession:
             atexit.unregister(self.restore)
         except Exception:
             pass
-        for sig, prev in self._prev_handlers.items():
+        saved_handlers = dict(self._prev_handlers)
+        self._prev_handlers.clear()
+        # Shield hardware preimage restoration from a second Ctrl+C/SIGTERM so RM/NVML state is never left dirty.
+        for sig in saved_handlers:
             try:
-                signal.signal(sig, prev)
+                signal.signal(sig, signal.SIG_IGN)
             except (OSError, ValueError):
                 pass
-        self._prev_handlers.clear()
-        if self._rm is not None:
-            try:
-                if self._orig_dctrl is not None:
-                    try:
-                        self._rm.set_domains_control(self._orig_dctrl)
-                        rb = self._rm.get_domains_control(self._dom_mask)
-                        if rb != self._orig_dctrl:
-                            self._emit("warning: CLK_DOMAINS restore readback differed from preimage")
-                        else:
-                            self._emit("restored original clock/voltage control block")
-                    except Exception as exc:
-                        self._emit(f"warning: failed to restore CLK_DOMAINS: {exc}")
-                if self._orig_rctrl is not None:
-                    try:
-                        self._rm.set_prop_rels_control(self._orig_rctrl)
-                        rb = self._rm.get_prop_rels()
-                        if rb is None or rb[1] != self._orig_rctrl:
-                            self._emit("warning: XBAR ratio restore readback differed from preimage")
-                        else:
-                            self._emit("restored original XBAR propagation ratio")
-                    except Exception as exc:
-                        self._emit(f"warning: failed to restore XBAR ratio: {exc}")
-            finally:
-                self._rm.close()
-                self._rm = None
-        if self._nvml is not None:
-            try:
-                if self._clocks_applied:
-                    try:
-                        self._nvml.set_vf_offset(0)
-                    except Exception as exc:
-                        self._emit(f"warning: failed to zero VF offset on restore: {exc}")
-                    if self._core_locked:
+        try:
+            # Always drop NVML VF offset to 0 BEFORE restoring RM clock/voltage domains so a high
+            # session VF offset never collides with prior aggressive XBAR/SYS offsets.
+            if self._nvml is not None and self._clocks_applied:
+                try:
+                    self._nvml.set_vf_offset(0)
+                    if self._rm is not None:
+                        time.sleep(0.05)
+                except Exception as exc:
+                    self._emit(f"warning: failed to zero VF offset on restore: {exc}")
+            if self._rm is not None:
+                try:
+                    if self._orig_dctrl is not None:
                         try:
-                            self._nvml.reset_locked_gpu_clock()
+                            self._rm.set_domains_control(self._orig_dctrl)
+                            rb = self._rm.get_domains_control(self._dom_mask)
+                            if rb != self._orig_dctrl:
+                                self._emit("warning: CLK_DOMAINS restore readback differed from preimage")
+                            else:
+                                self._emit("restored original clock/voltage control block")
                         except Exception as exc:
-                            self._emit(f"warning: failed to reset locked GPU clock: {exc}")
-                    if self._mem_locked:
+                            self._emit(f"warning: failed to restore CLK_DOMAINS: {exc}")
+                    if self._orig_rctrl is not None:
                         try:
-                            self._nvml.reset_locked_mem_clock()
+                            self._rm.set_prop_rels_control(self._orig_rctrl)
+                            rb = self._rm.get_prop_rels()
+                            if rb is None or rb[1] != self._orig_rctrl:
+                                self._emit("warning: XBAR ratio restore readback differed from preimage")
+                            else:
+                                self._emit("restored original XBAR propagation ratio")
                         except Exception as exc:
-                            self._emit(f"warning: failed to reset locked mem clock: {exc}")
-                    if self._orig_vf_offset not in (None, 0):
-                        try:
-                            self._nvml.set_vf_offset(self._orig_vf_offset)
-                        except Exception as exc:
-                            self._emit(f"warning: failed to restore prior VF offset: {exc}")
-                    self._emit("restored NVML GPU/memory clock locks and VF offset")
-            finally:
-                self._nvml.close()
-                self._nvml = None
+                            self._emit(f"warning: failed to restore XBAR ratio: {exc}")
+                finally:
+                    self._rm.close()
+                    self._rm = None
+            if self._nvml is not None:
+                try:
+                    if self._clocks_applied:
+                        if self._core_locked:
+                            self._core_clock_unlocked = True
+                            try:
+                                self._nvml.reset_locked_gpu_clock()
+                            except Exception as exc:
+                                self._emit(f"warning: failed to reset locked GPU clock: {exc}")
+                        if self._mem_locked:
+                            try:
+                                self._nvml.reset_locked_mem_clock()
+                            except Exception as exc:
+                                self._emit(f"warning: failed to reset locked mem clock: {exc}")
+                        if self._orig_vf_offset not in (None, 0):
+                            if (self._core_locked or self._core_clock_unlocked) and self._orig_vf_offset > 0:
+                                # Never reapply a positive VF offset after unlocking core clock:
+                                # an unlocked P0 boost + high prior VF offset risks PMU halt (Xid 62).
+                                self._emit(
+                                    f"note: kept GPC VF offset at 0 MHz (prior {self._orig_vf_offset:+d} MHz) "
+                                    "because locked core clock was reset; re-lock core clock before reapplying positive VF offset"
+                                )
+                            else:
+                                try:
+                                    self._nvml.set_vf_offset(self._orig_vf_offset)
+                                except Exception as exc:
+                                    self._emit(f"warning: failed to restore prior VF offset: {exc}")
+                        self._emit("restored NVML GPU/memory clock locks and VF offset")
+                finally:
+                    self._nvml.close()
+                    self._nvml = None
+        finally:
+            for sig, prev in saved_handlers.items():
+                try:
+                    signal.signal(sig, prev)
+                except (OSError, ValueError):
+                    pass
 
     def __exit__(self, kind, value, traceback) -> None:
         self.restore()

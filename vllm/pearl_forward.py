@@ -398,7 +398,7 @@ def check_build(build):
     }
 
 
-def check_job(job):
+def check_job(job, *, allow_pool_target: bool = False):
     """Verify the issued header window and the target encoded by its actual nBits."""
     header = bytes(job.incomplete_header_bytes)
     ancestors = [bytes(part) for part in job.ancestor_headers]
@@ -412,7 +412,12 @@ def check_job(job):
     bits = int.from_bytes(header[72:76], "little")
     size, mantissa = bits >> 24, bits & 0x7FFFFF
     target = mantissa << (8 * (size - 3)) if size >= 3 else mantissa >> (8 * (3 - size))
-    if bits & 0x800000 or not 0 < target < (1 << 256) or job.target != target:
+    if bits & 0x800000 or not 0 < target < (1 << 256):
+        raise ValueError("Job target differs from its header or is invalid")
+    if allow_pool_target:
+        if type(job.target) is not int or not target <= job.target < (1 << 256):
+            raise ValueError("Pool job target must be at least as easy as header nBits")
+    elif job.target != target:
         raise ValueError("Job target differs from its header or is invalid")
 
 
@@ -423,11 +428,12 @@ def _stamp(item):
 class _IssueReader:
     """Validate atomically replaced issue/heartbeat files as one observed pair."""
 
-    def __init__(self, path, parse, validate, stats, wait_seconds=4.0, poll=0.10):
+    def __init__(self, path, parse, validate, stats, wait_seconds=4.0, poll=0.05, revalidate_cap_s=0.10):
         self.path = path
         self.heartbeat = path.with_suffix(".heartbeat.json")
         self.parse, self.validate, self.stats = parse, validate, stats
         self.wait_seconds, self.poll = wait_seconds, poll
+        self.revalidate_cap_s = float(revalidate_cap_s)
         self.stamp = self.value = None
         self.revalidate_at = 0.0
 
@@ -489,7 +495,8 @@ class _IssueReader:
                 time.sleep(min(self.poll, remaining))
                 continue
             self.stamp, self.value = after, (new, next_job)
-            interval = min(2.0,max(0.,valid_for)) if type(valid_for) in (float,int) else 2.0
+            cap = self.revalidate_cap_s
+            interval = min(cap, max(0.0, valid_for)) if type(valid_for) in (float, int) else cap
             self.revalidate_at = start + interval
             if waiting:
                 self.stats.issue_sync_recoveries += 1

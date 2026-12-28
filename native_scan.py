@@ -170,6 +170,7 @@ class Plan:
                   hash_a=ha.hex(),hash_b=hb.hex(),seed_a=sa.hex(),seed_b=sb.hex())
         if self.share_target is not None:
             info["share_bound_hex"] = self.bound.to_bytes(32, "little").hex()
+            info["share_target_hex"] = f"{self.share_target:064x}"
         return info
 
 

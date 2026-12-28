@@ -1,7 +1,20 @@
-"""Job-specific B cache for the dense CUDA pipeline in Pearl commit 11956cb."""
+"""Job-specific B cache for the dense CUDA pipeline in Pearl V4.
+
+v0.9.9 enhancements:
+  - Optional 256-slot PinnedKeyRing for zero-allocation per-header key/target swaps.
+  - Optional RetainedPlanarCommitment 1 MiB subtree checkpoint metadata for fast
+    on-demand opening on winning hits.
+  - Opt-in PEARL_RELEASE_ORIG_WEIGHTS=1 helper (guarded by SM120 activation_peel unlock)
+    for releasing duplicate source weights once B' is published.
+"""
 
 from dataclasses import dataclass
+import os
 from types import SimpleNamespace
+
+
+def release_orig_weights_enabled() -> bool:
+    return os.environ.get("PEARL_RELEASE_ORIG_WEIGHTS", "0").strip().lower() in ("1", "true", "on")
 
 
 @dataclass(frozen=True)
@@ -16,7 +29,7 @@ class BAnchor:
 class CompactLayer:
     """Keep the prepared operands read by mixed_gemm. Rebuild opening planes only on a hit."""
 
-    def __init__(self, name, module, decode, validated_shapes, check_b_rows=None):
+    def __init__(self, name, module, decode, validated_shapes, check_b_rows=None, *, key_ring=None):
         from vllm_miner import state
 
         self.layer_name = name
@@ -26,9 +39,12 @@ class CompactLayer:
         self.decode = decode
         self.validated_shapes = validated_shapes
         self.check_b_rows = check_b_rows
+        self.key_ring = key_ring
         self.anchor = None
         self.ctx = None
         self.bytes_retained = 0
+        self.orig_weight_released = False
+        self.retained_commitment = None
 
     def _decode_weight(self):
         import torch
@@ -141,6 +157,11 @@ class CompactLayer:
         previous = self.ctx
         device = self.module.weight.device
         target = threshold_bytes_for(job, self.k, self.n, device=previous.config.device)
+        if self.key_ring is not None and self.key_ring.is_cuda_pinned:
+            _slot, key_a_dev, threshold_dev = self.key_ring.publish(bytes(key_a), bytes(target))
+        else:
+            key_a_dev = torch.tensor(list(key_a), dtype=torch.uint8, device=device)
+            threshold_dev = torch.tensor(list(target), dtype=torch.uint8, device=device)
         # New per-header tensors; pending launches may still own the previous
         # activation key or target. The heavy immutable B operands are shared.
         self.ctx = SimpleNamespace(
@@ -149,13 +170,30 @@ class CompactLayer:
                 | {
                     "job": job,
                     "key_a": bytes(key_a),
-                    "key_a_dev": torch.tensor(list(key_a), dtype=torch.uint8, device=device),
-                    "threshold_dev": torch.tensor(list(target), dtype=torch.uint8, device=device),
+                    "key_a_dev": key_a_dev,
+                    "threshold_dev": threshold_dev,
                 }
             )
         )
         stats.compact_b_ancestor_reuses += 1
         return self.ctx
+
+    def try_release_source_weight(self, *, peel_unlocked: bool = False, b_prime_direct_active: bool = False) -> bool:
+        """Opt-in helper to release duplicate source weight after B' is published.
+
+        Requires BOTH SM120 activation_peel unlock AND an active B'-direct serving +
+        reconstruction path (`b_prime_direct_active=True`) so original weights are never
+        discarded while `proof_planes()` or ancestor rebuilds still depend on `decode()`.
+        """
+        if not release_orig_weights_enabled() or not peel_unlocked or not b_prime_direct_active or self.ctx is None:
+            return False
+        if self.orig_weight_released:
+            return True
+        if hasattr(self.module, "weight") and hasattr(self.module.weight, "untyped_storage"):
+            self.module.weight.untyped_storage().resize_(0)
+            self.orig_weight_released = True
+            return True
+        return False
 
     def proof_planes(self, ctx):
         import torch

@@ -179,7 +179,7 @@ __global__ void noise_and_mix(const int8_t* __restrict__ codes, const uint8_t* _
             // Adjacent lanes own pairs of cells in the row; every four cells
             // share the decision from the first mixed FP32 word.
             const unsigned first=__shfl_sync(0xffffffffu,__float_as_uint(lo),lane & ~1);
-            const bool change=((first>>8)&127u)<112u;
+            const bool change=((~first)&0x7000u)!=0u;
             const uint16_t pair=uint16_t(final_code(lo,change,p[part])|(final_code(hi,change,p[part])<<8));
             if(row<m) *reinterpret_cast<uint16_t*>(out+idx)=pair;
         }

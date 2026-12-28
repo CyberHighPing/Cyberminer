@@ -38,7 +38,8 @@ def package(output):
 
 
 if __name__ == "__main__":
+    from fp8miner import VERSION
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", nargs="?", type=Path, default=Path("Cyberminer-linux-x86_64.zip"),
+    parser.add_argument("output", nargs="?", type=Path, default=Path(f"Cyberminer-{VERSION}-linux-x86_64.zip"),
                         help="new ZIP path")
     package(parser.parse_args().output)

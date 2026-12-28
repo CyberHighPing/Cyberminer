@@ -53,6 +53,13 @@ from fast_guard import (
     silu_and_mul_checked,
 )
 from fast_pipeline import StageWorkspacePool, launch_stages_pooled
+from async_b_staging import BackgroundWinHandover, PinnedKeyRing, detect_b_prep_backend
+from runtime_guards import (
+    DeviceCircuitBreaker,
+    check_gil_free_merkle_support,
+    is_oom_error,
+    unlock_activation_peel_sm120,
+)
 
 BUILD = Path(os.environ.get("PEARL_BUILD_DIR", "/opt/pearl-build"))
 FROZEN = os.environ.get("PEARL_FROZEN_SHA256", "")
@@ -450,6 +457,7 @@ class OptOfficialGates:
         self.fixed_job = fixed_job
         self._step_job = None
         self._step_all_resident = False
+        self._step_max_slot = 0
         self._available_bytes = available_bytes
         self.max_n = max(v[3] for v in entries.values())
         self.max_k = max(v[4] for v in entries.values())
@@ -466,10 +474,21 @@ class OptOfficialGates:
         self.checked_shapes = {name: [] for name in entries}
         self.b_guards = {name: RowGuard(fused=True, fast_host=True) for name in entries}
         self.proofs_saved = []
+        self._metrics_lock = threading.RLock()
+        self._proof_lock = self._metrics_lock
         self._decode_policy_cache = {}
+        self.b_prep_backend = detect_b_prep_backend()
+        self.circuit_breaker = DeviceCircuitBreaker(cooldown_s=30.0)
+        self.win_handover = BackgroundWinHandover(max_workers=2, max_pending=8)
+        self.activation_peel_sm120 = False
+        self.gil_free_merkle = False
+        self.key_ring = PinnedKeyRing(256, device="cuda:0")
 
-        if torch.cuda.get_device_capability(0) != (12, 1) or torch.cuda.current_device() != 0:
-            raise ValueError("Expected NVIDIA GB10 (cc 12.1) on cuda:0")
+        cap = torch.cuda.get_device_capability(0)
+        allow_sm120 = os.environ.get("PEARL_ALLOW_SM120", "1").strip().lower() not in ("0", "false", "no", "off")
+        valid_caps = ((12, 1), (12, 0)) if allow_sm120 else ((12, 1),)
+        if cap not in valid_caps or torch.cuda.current_device() != 0:
+            raise ValueError(f"Expected NVIDIA Blackwell (cc in {valid_caps}) on cuda:0, got {cap}")
         self.output.mkdir(mode=0o700, parents=True, exist_ok=True)
         if available_bytes() < self.reserve_bytes:
             raise MemoryError(f"System {self.reserve_bytes // GIB} GiB reserve is unavailable")
@@ -486,6 +505,8 @@ class OptOfficialGates:
             from vllm_miner.cutlass_compat import apply_cutlass_46_compat
 
             apply_cutlass_46_compat()
+            self.activation_peel_sm120 = unlock_activation_peel_sm120()
+            self.gil_free_merkle = check_gil_free_merkle_support(pm)
             if self.use_gb10_autotune:
                 install_gb10_autotune()
             self.pm, self.gemm, self.pipeline = pm, pearl_gemm, pipeline
@@ -533,6 +554,7 @@ class OptOfficialGates:
 
     def close(self):
         self._drain(True)
+        self.win_handover.close()
         self.pool.clear()
         self.cache.release_ready(final=True)
         self.cache.states.clear()
@@ -552,6 +574,7 @@ class OptOfficialGates:
         self._step_job = None
         self._step_all_resident = False
         self._step_max_extra = 0
+        self._step_max_slot = 0
         try:
             self._step_job = self._get_job()
         except Exception:
@@ -566,10 +589,25 @@ class OptOfficialGates:
                 self._step_all_resident = True
                 self._step_max_extra = max_extra_workspace
 
+    def _drain_signal_range(self, start_slot: int, end_slot: int) -> None:
+        if end_slot <= start_slot or not self.signal.doorbell():
+            return
+        try:
+            torch.cuda.current_stream(0).synchronize()
+            keys_host = self.pool.step_keys[start_slot:end_slot].cpu().numpy()
+            for row in keys_host:
+                self.signal.take_owned_hit(row.tobytes())
+                if not self.signal.doorbell():
+                    break
+        except Exception:
+            pass
+
     def end_step(self):
+        self._drain_signal_range(0, self._step_max_slot)
         self._step_job = None
         self._step_all_resident = False
         self._step_max_extra = 0
+        self._step_max_slot = 0
 
     def prewarm_b(self, warmup_jit=True, jit_ms=(1024, 2048, 4096)):
         t0 = time.monotonic()
@@ -669,7 +707,9 @@ class OptOfficialGates:
                 delegate = SimpleNamespace(apply=source)
                 def decode():
                     return reconstruct_bf16(module, delegate, n, k, x.device, chunk_rows=256)
-            return CompactLayer(name, logical, decode, self.checked_shapes[name], self.b_guards[name].check_b)
+            return CompactLayer(
+                name, logical, decode, self.checked_shapes[name], self.b_guards[name].check_b, key_ring=self.key_ring
+            )
 
         layer = self.cache.acquire(name, create, launch_bytes, self.reserve_bytes)
         prior = self.stats.compact_b_preparations
@@ -751,35 +791,68 @@ class OptOfficialGates:
         if self.after_height and int(issue["height"]) <= self.after_height:
             gauge["prior_window_height_fallbacks"] += 1
             return None
+        cb_ok, cb_token = self.circuit_breaker.allow_launch_token()
+        if not cb_ok:
+            gauge["circuit_breaker_fallbacks"] += 1
+            return None
+        probe_settled = False
         try:
-            layer, ctx = self._acquire(name, job, x, layout.extra_workspace(n, k) if is_window else 0)
-        except (BudgetHeadroomError, UpcastBudgetError):
-            self.cache.discard_unprepared(name)
-            gauge["reserve_fallbacks"] += 1
-            return None
+            try:
+                layer, ctx = self._acquire(name, job, x, layout.extra_workspace(n, k) if is_window else 0)
+            except (BudgetHeadroomError, UpcastBudgetError):
+                self.cache.discard_unprepared(name)
+                gauge["reserve_fallbacks"] += 1
+                return None
+            except Exception as exc:
+                if is_oom_error(exc):
+                    self.cache.discard_unprepared(name)
+                    torch.cuda.empty_cache()
+                    self.circuit_breaker.record_failure(exc)
+                    probe_settled = True
+                    gauge["oom_circuit_breaker_trips"] += 1
+                    return None
+                raise
 
-        b_guard = self.b_guards[name]
-        q = self.quality.get(name)
-        anchor = ctx.anchor.ancestor
-        if not b_guard.allow_b(layer, ctx) or (q is not None and q[0] == anchor and not q[1]):
-            gauge["weight_or_quality_fallbacks"] += 1
-            self.cache.release_ready()
-            return None
+            b_guard = self.b_guards[name]
+            q = self.quality.get(name)
+            anchor = ctx.anchor.ancestor
+            if not b_guard.allow_b(layer, ctx) or (q is not None and q[0] == anchor and not q[1]):
+                gauge["weight_or_quality_fallbacks"] += 1
+                self.cache.release_ready()
+                return None
 
-        h, w = ctx.config.tile_rows, ctx.config.tile_cols
-        if (h, w) != (4, 64):
-            raise ArithmeticError(f"Unexpected lottery geometry {(h, w)}")
+            h, w = ctx.config.tile_rows, ctx.config.tile_cols
+            if (h, w) != (4, 64):
+                raise ArithmeticError(f"Unexpected lottery geometry {(h, w)}")
 
-        flat = x.contiguous()
-        ws, y = launch_stages_pooled(
-            self.pool, ctx, flat, self.signal,
-            layer_id=layer.layer_id, step_slot=step_slot, record_hits=True,
-            c_out=c_out,
-        )
-        self.meter["actual_official_launches"] += 1
-        gauge["actual_official_launches"] += 1
-        fam_gauge["actual_official_launches"] += 1
-        self.heights[int(issue["height"])] += 1
+            try:
+                flat = x.contiguous()
+                ws, y = launch_stages_pooled(
+                    self.pool, ctx, flat, self.signal,
+                    layer_id=layer.layer_id, step_slot=step_slot, record_hits=True,
+                    c_out=c_out,
+                )
+            except Exception as exc:
+                if is_oom_error(exc):
+                    torch.cuda.empty_cache()
+                    self.circuit_breaker.record_failure(exc)
+                    probe_settled = True
+                    gauge["oom_circuit_breaker_trips"] += 1
+                    if not self._step_all_resident:
+                        self.cache.release_ready()
+                    return None
+                raise
+            self._step_max_slot = max(self._step_max_slot, step_slot + 1)
+            self.circuit_breaker.record_success(cb_token)
+            probe_settled = True
+        finally:
+            if not probe_settled:
+                self.circuit_breaker.release_probe(cb_token)
+        with self._metrics_lock:
+            self.meter["actual_official_launches"] += 1
+            gauge["actual_official_launches"] += 1
+            fam_gauge["actual_official_launches"] += 1
+            self.heights[int(issue["height"])] += 1
 
         def native(a):
             return _apply_native_fast(source, module, a, bias=None, shape_nk=(n, k))
@@ -883,15 +956,18 @@ class OptOfficialGates:
             else:
                 served = y
 
-        gauge["native_repaired_rows"] += num_bad
-        fam_gauge["native_repaired_rows"] += num_bad
-        fam_gauge["below_floor_rows"] += below_floor
-        fam_gauge["nonfinite_rows"] += nonfinite
+        with self._metrics_lock:
+            gauge["native_repaired_rows"] += num_bad
+            fam_gauge["native_repaired_rows"] += num_bad
+            fam_gauge["below_floor_rows"] += below_floor
+            fam_gauge["nonfinite_rows"] += nonfinite
 
         checked_model_rows = ()
         if need_quality:
             if (is_window or isinstance(layout, MixedLayout)) and mask.bit_count() < 4:
-                gauge["awaiting_four_usable_tiles"] += 1
+                self._drain_signal_range(step_slot, step_slot + 1)
+                with self._metrics_lock:
+                    gauge["awaiting_four_usable_tiles"] += 1
                 if not self._step_all_resident:
                     self.cache.release_ready()
                 return None
@@ -900,8 +976,10 @@ class OptOfficialGates:
             if ok:
                 checked_model_rows = tuple(measured["sample_row_indices"])
             else:
-                gauge["first_real_sample_fallbacks"] += 1
-                fam_gauge["first_real_sample_fallbacks"] += 1
+                self._drain_signal_range(step_slot, step_slot + 1)
+                with self._metrics_lock:
+                    gauge["first_real_sample_fallbacks"] += 1
+                    fam_gauge["first_real_sample_fallbacks"] += 1
                 if not self._step_all_resident:
                     self.cache.release_ready()
                 return None
@@ -998,10 +1076,12 @@ class OptOfficialGates:
                         self.signal.take_owned_hit(key)
                         has_doorbell = self.signal.doorbell()
                     self.sync_layers.add(r["name"])
-                    self.meter["speculative_guard_trips"] += 1
+                    with self._metrics_lock:
+                        self.meter["speculative_guard_trips"] += 1
                 if c_slot is not None:
                     self.force_sync_c_layers.add(r["name"])
-                    self.meter["deferred_c_trips"] += 1
+                    with self._metrics_lock:
+                        self.meter["deferred_c_trips"] += 1
             elif r.get("pipelined") and has_doorbell:
                 hit = self.signal.take_owned_hit(key)
                 if hit is not None:
@@ -1214,19 +1294,23 @@ class OptOfficialGates:
         }
         target = r["numeric_target"]
         values["expected_original_hits"] = (credited // (h * w * k)) * (min((1 << 256) - 1, target * h * w * k) + 1) / (1 << 256)
-        self.meter.update(values)
-        self.per_layer[r["name"]].update(values)
-        self.per_family[family].update(values)
+        with self._metrics_lock:
+            self.meter.update(values)
+            self.per_layer[r["name"]].update(values)
+            self.per_family[family].update(values)
 
         tile = r["hit_tile"]
         if tile is None:
             return
         if not (newly & (1 << tile)):
-            self.meter["filtered_duplicate_or_fallback_hits"] += 1
+            with self._metrics_lock:
+                self.meter["filtered_duplicate_or_fallback_hits"] += 1
             return
-        self.meter["original_difficulty_hits"] += 1
+        with self._metrics_lock:
+            self.meter["original_difficulty_hits"] += 1
         if not r["draft"]:
-            self.meter["insufficient_proof_memory" if r.get("insufficient_proof_memory") else "policy_filtered_hits"] += 1
+            with self._metrics_lock:
+                self.meter["insufficient_proof_memory" if r.get("insufficient_proof_memory") else "policy_filtered_hits"] += 1
             return
         if self.mode == "live":
             try:
@@ -1234,17 +1318,30 @@ class OptOfficialGates:
             except ValueError as exc:
                 if str(exc) != "stale or unconfirmed testnet2 job":
                     raise
-                self.meter["stale_hits"] += 1
+                with self._metrics_lock:
+                    self.meter["stale_hits"] += 1
                 return
             if bytes(job.incomplete_header_bytes) != ident[0] or current["height"] != issue["height"]:
-                self.meter["stale_hits"] += 1
+                with self._metrics_lock:
+                    self.meter["stale_hits"] += 1
                 return
         raw, meta = r["draft"]
         from pearl_forward import save_candidate
-        saved = save_candidate(self.output, raw, meta, issue)
-        self.meter["verified_openings"] += 1
-        self.per_family[family]["verified_openings"] += 1
-        self.proofs_saved.append({"name": r["name"], "family": family, "mnk": [m, n, k], "path": str(saved), "bytes": len(raw)})
+
+        def _persist():
+            saved = save_candidate(self.output, raw, meta, issue)
+            entry = {"name": r["name"], "family": family, "mnk": [m, n, k], "path": str(saved), "bytes": len(raw)}
+            with self._metrics_lock:
+                self.meter["verified_openings"] += 1
+                self.per_family[family]["verified_openings"] += 1
+                self.proofs_saved.append(entry)
+            return entry
+
+        if self.mode == "live" and os.environ.get("PEARL_ASYNC_WIN_HANDOVER", "1").strip().lower() not in ("0", "false", "no", "off"):
+            if self.win_handover.submit(_persist) is None:
+                _persist()
+        else:
+            _persist()
 
     def complete(self, r):
         if not r["consumed"]:
@@ -1269,9 +1366,14 @@ class OptOfficialGates:
         self._record_complete_metrics(r, physical_new, newly)
 
     def report(self):
+        with self._metrics_lock:
+            work_snap = dict(self.meter)
+            per_fam_snap = {k: dict(v) for k, v in self.per_family.items() if v}
+            heights_snap = dict(self.heights)
+            proofs_snap = list(self.proofs_saved)
         return {
-            "work": dict(self.meter),
-            "per_family": {k: dict(v) for k, v in self.per_family.items() if v},
+            "work": work_snap,
+            "per_family": per_fam_snap,
             "fidelity_summary": {
                 fam: {
                     "checked": sum(1 for k, v in self.quality.items() if fam in k),
@@ -1285,9 +1387,9 @@ class OptOfficialGates:
             "compact_b": dict(self.cache.report),
             "weight_preparations": self.stats.compact_b_preparations,
             "ancestor_reuses": self.stats.compact_b_ancestor_reuses,
-            "template_launch_counts": dict(self.heights),
+            "template_launch_counts": heights_snap,
             "work_keys_in_worker_lifetime": len(self.seen),
-            "proofs_saved": list(self.proofs_saved),
+            "proofs_saved": proofs_snap,
             "options": {
                 "fast_dequant": self.use_fast_dequant,
                 "fused_swiglu": self.use_fused_swiglu,
@@ -1298,7 +1400,13 @@ class OptOfficialGates:
                 "satfinite_guard": self.use_satfinite_guard,
                 "batched_ledger": True,
                 "reserve_gib": self.reserve_bytes // GIB,
+                "b_prep_backend": self.b_prep_backend,
+                "activation_peel_sm120": self.activation_peel_sm120,
+                "gil_free_merkle": self.gil_free_merkle,
+                "key_ring_cuda_pinned": self.key_ring.is_cuda_pinned,
             },
+            "circuit_breaker": self.circuit_breaker.snapshot(),
+            "win_handover": self.win_handover.snapshot(),
         }
 
 
@@ -1550,6 +1658,10 @@ class _OptAdapter:
                 return result
             finally:
                 self.frame = None
+                if self.moe_manager is not None:
+                    self.moe_manager.end_step()
+                if self.official is not None:
+                    self.official.end_step()
 
         self.hooks.enter_context(patch.object(self.runner, "execute_model", execute))
 
@@ -2000,6 +2112,10 @@ class _OptAdapter:
     def close(self):
         if self.frame is not None:
             raise RuntimeError("Deactivate after execute_model finishes")
+        if self.moe_manager is not None:
+            self.moe_manager.win_handover.flush()
+        if self.official is not None:
+            self.official.win_handover.flush()
         try:
             return self.report()
         finally:

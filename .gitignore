@@ -104,10 +104,13 @@
 !/tests/test_proof_profile.py
 !/tests/test_stratum.py
 !/tests/test_v093_fixes.py
+!/tests/test_v099_pool_gateway.py
 !/vllm/
 !/vllm/.env.example
 !/vllm/README.md
+!/vllm/async_b_staging.py
 !/vllm/compact_b.py
+!/vllm/decode_pad_sm120.py
 !/vllm/fast_guard.py
 !/vllm/fast_pipeline.py
 !/vllm/finite_guard.py
@@ -121,9 +124,11 @@
 !/vllm/pearl_forward.py
 !/vllm/privacy_audit.py
 !/vllm/requirements.txt
+!/vllm/runtime_guards.py
 !/vllm/serve_opt_vllm.py
 !/vllm/serve_qwen4_vllm.py
 !/vllm/tests/
+!/vllm/tests/test_v099_vllm_upgrades.py
 !/vllm/tests/test_vllm_offline.py
 !/vllm/worker_common.py
 !/vllm/worker_ledger_cpu.py

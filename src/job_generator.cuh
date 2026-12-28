@@ -300,8 +300,23 @@ PJ_INLINE Word rotr(Word x) {
 #endif
 }
 PJ_INLINE void g(Word& a, Word& b, Word& c, Word& d, Word x, Word y) {
+#ifdef __CUDA_ARCH__
+    a = a + b + x;
+    const Word t0 = d ^ a;
+    c = c + __funnelshift_r(t0, t0, 16u);
+    d = __byte_perm(t0, t0, 0x1032u);
+    const Word u0 = b ^ c;
+    b = __funnelshift_r(u0, u0, 12u);
+    a = a + b + y;
+    const Word t1 = d ^ a;
+    c = c + __funnelshift_r(t1, t1, 8u);
+    d = __byte_perm(t1, t1, 0x0321u);
+    const Word u1 = b ^ c;
+    b = __funnelshift_r(u1, u1, 7u);
+#else
     a+=b+x;d=rotr<16>(d^a);c+=d;b=rotr<12>(b^c);
     a+=b+y;d=rotr<8>(d^a);c+=d;b=rotr<7>(b^c);
+#endif
 }
 PJ_INLINE constexpr unsigned perm(unsigned i) {
     constexpr unsigned order[16]={2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8};

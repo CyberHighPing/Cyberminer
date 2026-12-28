@@ -357,6 +357,14 @@ inline bool l2b_cache_ea_setting(){
     throw std::invalid_argument("PEARL_L2B_CACHE_EA must be 0/off or 1/on");
 }
 
+inline bool w8_pdl_setting(){
+    const char* s=std::getenv("PEARL_W8_PDL");
+    if(!s||!*s)return false;
+    if(!std::strcmp(s,"1")||!std::strcmp(s,"on")||!std::strcmp(s,"true"))return true;
+    if(!std::strcmp(s,"0")||!std::strcmp(s,"off")||!std::strcmp(s,"false"))return false;
+    throw std::invalid_argument("PEARL_W8_PDL must be 0/off or 1/on");
+}
+
 inline int l2b_swz_setting(){
     const char* s=std::getenv("PEARL_L2B_SWZ");
     if(!s||!*s||!std::strcmp(s,"0")||!std::strcmp(s,"off"))return 0;
@@ -652,8 +660,9 @@ public:
                 throw std::invalid_argument("fused L2-B 256x224 requires PEARL_SMEM_LOAD=lds128");
             const int eff=resolve_wide_kernel(wide_kernel_setting(),k);
             const bool use_ea=(la.ea_table != nullptr);
+            const bool use_pdl=w8_pdl_setting();
             const bool want_s3=(eff==43 || eff==45);
-            auto launch_w8=[&](auto fn, int stages_w8, std::uint64_t bit){
+            auto launch_w8=[&](auto fn, int stages_w8, std::uint64_t bit, bool pdl){
                 const int smem=stages_w8*(256+224)*bk;
                 if(!(lds128_configured_&bit)){
                     check_cuda(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem),"configure l2b w8 256x224");
@@ -671,59 +680,114 @@ public:
                     cudaEvent_t ev_gemm[2]{};
                     cudaEvent_t ev_hash[2]{};
                     int dev = -1;
-                    void ensure() {
-                        int cur = 0; cudaGetDevice(&cur);
-                        if (st && dev == cur) return;
-                        if (st) {
-                            cudaStreamDestroy(st);
-                            cudaEventDestroy(ev_gemm[0]); cudaEventDestroy(ev_gemm[1]);
-                            cudaEventDestroy(ev_hash[0]); cudaEventDestroy(ev_hash[1]);
-                        }
-                        cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+                    void destroy() {
+                        if (st) { cudaStreamDestroy(st); st = nullptr; }
                         for (int i = 0; i < 2; ++i) {
-                            cudaEventCreateWithFlags(&ev_gemm[i], cudaEventDisableTiming);
-                            cudaEventCreateWithFlags(&ev_hash[i], cudaEventDisableTiming);
+                            if (ev_gemm[i]) { cudaEventDestroy(ev_gemm[i]); ev_gemm[i] = nullptr; }
+                            if (ev_hash[i]) { cudaEventDestroy(ev_hash[i]); ev_hash[i] = nullptr; }
+                        }
+                        dev = -1;
+                    }
+                    void ensure() {
+                        int cur = 0; check_cuda(cudaGetDevice(&cur), "get device w8 hash stream");
+                        if (st && dev == cur) return;
+                        destroy();
+                        cudaStream_t new_st = nullptr;
+                        cudaEvent_t new_gemm[2]{}, new_hash[2]{};
+                        try {
+                            check_cuda(cudaStreamCreateWithFlags(&new_st, cudaStreamNonBlocking), "create w8 hash stream");
+                            for (int i = 0; i < 2; ++i) {
+                                check_cuda(cudaEventCreateWithFlags(&new_gemm[i], cudaEventDisableTiming), "create w8 gemm event");
+                                check_cuda(cudaEventCreateWithFlags(&new_hash[i], cudaEventDisableTiming), "create w8 hash event");
+                            }
+                        } catch (...) {
+                            if (new_st) cudaStreamDestroy(new_st);
+                            for (int i = 0; i < 2; ++i) {
+                                if (new_gemm[i]) cudaEventDestroy(new_gemm[i]);
+                                if (new_hash[i]) cudaEventDestroy(new_hash[i]);
+                            }
+                            throw;
+                        }
+                        st = new_st;
+                        for (int i = 0; i < 2; ++i) {
+                            ev_gemm[i] = new_gemm[i];
+                            ev_hash[i] = new_hash[i];
                         }
                         dev = cur;
                     }
-                    ~W8HashStream() {
-                        if (st) {
-                            cudaStreamDestroy(st);
-                            cudaEventDestroy(ev_gemm[0]); cudaEventDestroy(ev_gemm[1]);
-                            cudaEventDestroy(ev_hash[0]); cudaEventDestroy(ev_hash[1]);
-                        }
-                    }
+                    ~W8HashStream() { destroy(); }
                 };
                 static W8HashStream s_w8_hs;
                 s_w8_hs.ensure();
+                cudaLaunchAttribute pdl_attr[1]{};
+                pdl_attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                pdl_attr[0].val.programmaticStreamSerializationAllowed = 1;
+                cudaLaunchConfig_t prep_cfg{};
+                prep_cfg.gridDim = dim3(unsigned(grid_sms * 4));
+                prep_cfg.blockDim = dim3(256u);
+                prep_cfg.dynamicSmemBytes = 0;
+                prep_cfg.stream = nullptr;
+                prep_cfg.attrs = pdl_attr;
+                prep_cfg.numAttrs = 1;
+                cudaLaunchConfig_t gemm_cfg{};
+                gemm_cfg.gridDim = dim3(unsigned(grid_sms));
+                gemm_cfg.blockDim = dim3(256u);
+                gemm_cfg.dynamicSmemBytes = size_t(smem);
+                gemm_cfg.stream = nullptr;
+                gemm_cfg.attrs = pdl_attr;
+                gemm_cfg.numAttrs = 1;
                 for(int ps=0;ps<la.num_strips;++ps){
                     const int slot=ps&1;
                     Word* dst_fold=fold_buf+size_t(slot)*strip_fold_words;
                     const int swz_packed=(la.swz&15)|((ps&1)<<4);
                     const int ftr_strip=(la.first_row>>4)+ps*strip_trows;
-                    if(use_ea) prep_a_strip_w8_lds128<true><<<grid_sms*4,256>>>(la,ps,k);
-                    else       prep_a_strip_w8_lds128<false><<<grid_sms*4,256>>>(la,ps,k);
-                    if(ps>=2) cudaStreamWaitEvent(nullptr,s_w8_hs.ev_hash[slot],0);
-                    fn<<<grid_sms,256,smem>>>(
-                        la.a_ring,b_panel,dst_fold,la.tiles_per_sm,la.gm_step,la.gn,swz_packed);
-                    cudaEventRecord(s_w8_hs.ev_gemm[slot],nullptr);
-                    cudaStreamWaitEvent(s_w8_hs.st,s_w8_hs.ev_gemm[slot],0);
+                    // Wait for prior hash of this fold slot BEFORE prep_a so prep_a -> GEMM stay strictly adjacent for PDL.
+                    if(ps>=2) check_cuda(cudaStreamWaitEvent(nullptr,s_w8_hs.ev_hash[slot],0),"wait w8 hash slot");
+                    if(pdl){
+                        if(ps==0){
+                            if(use_ea) prep_a_strip_w8_lds128<true,true><<<grid_sms*4,256>>>(la,ps,k);
+                            else       prep_a_strip_w8_lds128<false,true><<<grid_sms*4,256>>>(la,ps,k);
+                            check_cuda(cudaGetLastError(),"launch pdl prep_a 0");
+                        }else{
+                            if(use_ea) check_cuda(cudaLaunchKernelEx(&prep_cfg,prep_a_strip_w8_lds128<true,true>,la,ps,k),"launch pdl prep_a");
+                            else       check_cuda(cudaLaunchKernelEx(&prep_cfg,prep_a_strip_w8_lds128<false,true>,la,ps,k),"launch pdl prep_a");
+                        }
+                        check_cuda(cudaLaunchKernelEx(&gemm_cfg,fn,la.a_ring,b_panel,dst_fold,la.tiles_per_sm,la.gm_step,la.gn,swz_packed),"launch pdl w8 224");
+                    }else{
+                        if(use_ea) prep_a_strip_w8_lds128<true,false><<<grid_sms*4,256>>>(la,ps,k);
+                        else       prep_a_strip_w8_lds128<false,false><<<grid_sms*4,256>>>(la,ps,k);
+                        fn<<<grid_sms,256,smem>>>(
+                            la.a_ring,b_panel,dst_fold,la.tiles_per_sm,la.gm_step,la.gn,swz_packed);
+                    }
+                    check_cuda(cudaEventRecord(s_w8_hs.ev_gemm[slot],nullptr),"record w8 gemm event");
+                    check_cuda(cudaStreamWaitEvent(s_w8_hs.st,s_w8_hs.ev_gemm[slot],0),"wait w8 gemm event");
                     hash_16x112_strip<<<hash_grid,128,0,s_w8_hs.st>>>(
                         dst_fold,strip_trows,panel_tcols,ftr_strip,first_col/112,full_fold_cols,job,hits,target,capacity);
-                    cudaEventRecord(s_w8_hs.ev_hash[slot],s_w8_hs.st);
+                    check_cuda(cudaEventRecord(s_w8_hs.ev_hash[slot],s_w8_hs.st),"record w8 hash event");
                 }
                 if(la.num_strips>0){
-                    cudaStreamWaitEvent(nullptr,s_w8_hs.ev_hash[(la.num_strips-1)&1],0);
+                    check_cuda(cudaStreamWaitEvent(nullptr,s_w8_hs.ev_hash[(la.num_strips-1)&1],0),"wait final w8 hash");
                 }
             };
             if(k==2048){
-                launch_w8(scan_wide_l2b_w8_224<2,32>, 2, 1ull<<40);
+                if(use_pdl) launch_w8(scan_wide_l2b_w8_224<2,32,true>,  2, 1ull<<45, true);
+                else        launch_w8(scan_wide_l2b_w8_224<2,32,false>, 2, 1ull<<40, false);
             }else if(k==3840){
-                if(want_s3) launch_w8(scan_wide_l2b_w8_224<3,60>, 3, 1ull<<41);
-                else        launch_w8(scan_wide_l2b_w8_224<2,60>, 2, 1ull<<42);
+                if(want_s3){
+                    if(use_pdl) launch_w8(scan_wide_l2b_w8_224<3,60,true>,  3, 1ull<<46, true);
+                    else        launch_w8(scan_wide_l2b_w8_224<3,60,false>, 3, 1ull<<41, false);
+                }else{
+                    if(use_pdl) launch_w8(scan_wide_l2b_w8_224<2,60,true>,  2, 1ull<<47, true);
+                    else        launch_w8(scan_wide_l2b_w8_224<2,60,false>, 2, 1ull<<42, false);
+                }
             }else if(k==3072){
-                if(want_s3) launch_w8(scan_wide_l2b_w8_224<3,48>, 3, 1ull<<43);
-                else        launch_w8(scan_wide_l2b_w8_224<2,48>, 2, 1ull<<44);
+                if(want_s3){
+                    if(use_pdl) launch_w8(scan_wide_l2b_w8_224<3,48,true>,  3, 1ull<<48, true);
+                    else        launch_w8(scan_wide_l2b_w8_224<3,48,false>, 3, 1ull<<43, false);
+                }else{
+                    if(use_pdl) launch_w8(scan_wide_l2b_w8_224<2,48,true>,  2, 1ull<<49, true);
+                    else        launch_w8(scan_wide_l2b_w8_224<2,48,false>, 2, 1ull<<44, false);
+                }
             }else{
                 throw std::invalid_argument("fused L2-B 256x224 supports K=2048, 3072, or 3840");
             }

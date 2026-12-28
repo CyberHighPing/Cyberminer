@@ -22,8 +22,10 @@ Design invariants:
 from collections import Counter
 from dataclasses import dataclass
 import gc
+import os
 from pathlib import Path
 import re
+import threading
 import time
 from types import SimpleNamespace
 
@@ -31,9 +33,18 @@ import torch
 import triton
 import triton.language as tl
 
+from async_b_staging import BackgroundWinHandover, detect_b_prep_backend
+from runtime_guards import DeviceCircuitBreaker, is_oom_error
+
 GIB = 1 << 30
 MOE_FAMILY = "mlp.experts.w13"
 MOE_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.experts$")
+
+
+def moe_freeze_slot_enabled() -> bool:
+    """Return True unless PEARL_MOE_FREEZE_SLOT explicitly disables ping-pong + freeze slot."""
+    raw = os.environ.get("PEARL_MOE_FREEZE_SLOT", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
 
 
 # =============================================================================
@@ -360,7 +371,17 @@ class _MoeBucketWS:
 
 
 class MoeWorkspacePool:
-    def __init__(self, device: torch.device, experts: int, topk: int, n_e: int, k: int, max_slots: int = 96):
+    def __init__(
+        self,
+        device: torch.device,
+        experts: int,
+        topk: int,
+        n_e: int,
+        k: int,
+        max_slots: int = 96,
+        *,
+        single_freeze_slot: bool | None = None,
+    ):
         from pearl_gemm import TensorHashConfig
 
         self.device = device
@@ -369,6 +390,7 @@ class MoeWorkspacePool:
         self.n_e = n_e
         self.h_mid = n_e // 2
         self.k = k
+        self.single_freeze_slot = moe_freeze_slot_enabled() if single_freeze_slot is None else bool(single_freeze_slot)
         self.th_cfg = TensorHashConfig(sync_loads=True)
         self.expert_arange = torch.arange(experts, device=device, dtype=torch.int32)
         self.step_pow_keys = torch.empty((max_slots, 32), dtype=torch.uint8, device=device)
@@ -392,6 +414,7 @@ class MoeWorkspacePool:
         self._inv_perm = torch.empty(0, dtype=torch.int32, device=device)
         self._buckets: dict[int, _MoeBucketWS] = {}
         self._rings: dict[int, list[_RetainedASlot]] = {}
+        self._freeze_slots: dict[int, _RetainedASlot] = {}
         self._cfg_cache: dict[tuple, tuple] = {}
 
     @staticmethod
@@ -563,24 +586,51 @@ class MoeWorkspacePool:
         self._buckets[m_tok] = ws
         return ws
 
-    def get_ring_slot(self, ws: _MoeBucketWS, ring_idx: int) -> _RetainedASlot:
+    def _alloc_retained_slot(self, m_tok: int, cum_m: int) -> _RetainedASlot:
         from pearl_gemm import pre_quant_output_shapes
 
+        d = self.device
+        cs, ss = pre_quant_output_shapes(m_tok, self.k)
+        raw_r = cum_m * 4
+        pad_r = -(-raw_r // self.th_cfg.chunk_size) * self.th_cfg.chunk_size
+        return _RetainedASlot(
+            codes=torch.empty(cs, dtype=torch.int8, device=d),
+            scales=torch.empty(ss, dtype=torch.bfloat16, device=d),
+            tok_pad=torch.zeros(pad_r // 4, dtype=torch.int32, device=d),
+            m_indptr=torch.zeros(self.experts + 1, dtype=torch.int32, device=d),
+            commitments=torch.empty(64, dtype=torch.uint8, device=d),
+        )
+
+    def get_ring_slot(self, ws: _MoeBucketWS, ring_idx: int) -> _RetainedASlot:
         while len(ws.ring) <= ring_idx:
-            d = self.device
-            cs, ss = pre_quant_output_shapes(ws.m_tok, self.k)
-            raw_r = ws.cum_m * 4
-            pad_r = -(-raw_r // self.th_cfg.chunk_size) * self.th_cfg.chunk_size
-            ws.ring.append(
-                _RetainedASlot(
-                    codes=torch.empty(cs, dtype=torch.int8, device=d),
-                    scales=torch.empty(ss, dtype=torch.bfloat16, device=d),
-                    tok_pad=torch.zeros(pad_r // 4, dtype=torch.int32, device=d),
-                    m_indptr=torch.zeros(self.experts + 1, dtype=torch.int32, device=d),
-                    commitments=torch.empty(64, dtype=torch.uint8, device=d),
-                )
-            )
+            ws.ring.append(self._alloc_retained_slot(ws.m_tok, ws.cum_m))
         return ws.ring[ring_idx]
+
+    def get_freeze_slot(self, m_tok: int, cum_m: int) -> _RetainedASlot:
+        sl = self._freeze_slots.get(m_tok)
+        if sl is None:
+            sl = self._alloc_retained_slot(m_tok, cum_m)
+            self._freeze_slots[m_tok] = sl
+        return sl
+
+    @staticmethod
+    def copy_slot_into(src: _RetainedASlot, dst: _RetainedASlot) -> _RetainedASlot:
+        dst.codes.copy_(src.codes)
+        dst.scales.copy_(src.scales)
+        dst.tok_pad.copy_(src.tok_pad)
+        dst.m_indptr.copy_(src.m_indptr)
+        dst.commitments.copy_(src.commitments)
+        return dst
+
+    @staticmethod
+    def clone_slot_cpu(src: _RetainedASlot) -> _RetainedASlot:
+        return _RetainedASlot(
+            codes=src.codes.cpu().clone(),
+            scales=src.scales.cpu().clone(),
+            tok_pad=src.tok_pad.cpu().clone(),
+            m_indptr=src.m_indptr.cpu().clone(),
+            commitments=src.commitments.cpu().clone(),
+        )
 
     def reset_step(self, n_slots: int | None = None):
         if n_slots is None:
@@ -626,11 +676,15 @@ class MoeWorkspacePool:
             for sl in ring:
                 for t in (sl.codes, sl.scales, sl.tok_pad, sl.m_indptr, sl.commitments):
                     _acc(t)
+        for sl in self._freeze_slots.values():
+            for t in (sl.codes, sl.scales, sl.tok_pad, sl.m_indptr, sl.commitments):
+                _acc(t)
         return total
 
     def clear(self):
         self._buckets.clear()
         self._rings.clear()
+        self._freeze_slots.clear()
         self._cfg_cache.clear()
         d = self.device
         self._slab_main = torch.empty(0, dtype=torch.uint8, device=d)
@@ -979,7 +1033,27 @@ class MoePearlManager:
         # Payload-less dedicated HitSignal so MoE winners are never shadowed by dense hits (and vice versa)
         self.signal = HitSignal(HitSignalConfig(max_m=4, max_k=self.k), device=self.device)
         max_slots = max(96, len(self.ordered) * 4)
-        self.pool = MoeWorkspacePool(self.device, self.experts, self.topk, self.n_e, self.k, max_slots=max_slots)
+        self.single_freeze_slot = moe_freeze_slot_enabled()
+        self.pool = MoeWorkspacePool(
+            self.device,
+            self.experts,
+            self.topk,
+            self.n_e,
+            self.k,
+            max_slots=max_slots,
+            single_freeze_slot=self.single_freeze_slot,
+        )
+        self.b_prep_backend = detect_b_prep_backend()
+        self.circuit_breaker = DeviceCircuitBreaker(cooldown_s=30.0)
+        self.win_handover = BackgroundWinHandover(max_workers=2, max_pending=8)
+        self._win_lock = (
+            getattr(official_gates, "_metrics_lock", None)
+            or getattr(official_gates, "_proof_lock", None)
+            or threading.RLock()
+        )
+        self._ping_events: dict[int, list[torch.cuda.Event]] = {}
+        self._ping_owners: dict[int, list[dict | None]] = {}
+        self._freeze_claimed: set[int] = set()
 
         # Deduplication ledger: header_bytes -> {row_fingerprint_16B: bitmask_of_moe_layers}
         self.layer_bits = {cl.layer_name: (1 << i) for i, cl in enumerate(self.ordered)}
@@ -1011,14 +1085,16 @@ class MoePearlManager:
         all_new = all(cl.ctx is None for cl in targets)
         avail = _mem_available_bytes()
         if avail < peak_floor + int(2.7 * GIB) + (layer_steady_bytes if all_new else 0):
-            self.stats["prep_declined_low_mem"] += 1
+            with self._win_lock:
+                self.stats["prep_declined_low_mem"] += 1
             if all_new:
                 self._new_pack_retry_after = time.monotonic() + 30.0
             return 0
         if need_any_new and avail < self.reserve_bytes + layer_steady_bytes:
             # Only skip when there are no already-resident layers that need an in-place ancestor rebuild.
             if all_new:
-                self.stats["prep_declined_low_mem"] += 1
+                with self._win_lock:
+                    self.stats["prep_declined_low_mem"] += 1
                 self._new_pack_retry_after = time.monotonic() + 30.0
                 return 0
 
@@ -1079,12 +1155,14 @@ class MoePearlManager:
                         avail_now < peak_floor + layer_steady_bytes
                         or (avail_now + temp_scratch_bytes) < self.reserve_bytes + layer_steady_bytes
                     ):
-                        self.stats["prep_stopped_low_mem"] += 1
+                        with self._win_lock:
+                            self.stats["prep_stopped_low_mem"] += 1
                         self._new_pack_retry_after = time.monotonic() + 30.0
                         break
                 cl.build_with_scratch(job, bf16_buf, b_codes, b_scales, buffers)
                 built += 1
-                self.stats["compact_b_preparations"] += 1
+                with self._win_lock:
+                    self.stats["compact_b_preparations"] += 1
             torch.cuda.synchronize()
         finally:
             del bf16_buf, b_codes, b_scales, buffers
@@ -1103,7 +1181,8 @@ class MoePearlManager:
             else:
                 if cl.refresh_same_ancestor(job):
                     reused += 1
-                    self.stats["compact_b_ancestor_reuses"] += 1
+                    with self._win_lock:
+                        self.stats["compact_b_ancestor_reuses"] += 1
         built = self._prepare_layers_batch(to_build, job)
 
         jit_compiled = []
@@ -1147,6 +1226,10 @@ class MoePearlManager:
         self._step_ready = False
         self._step_issue = None
         self._step_job = None
+        for owners in self._ping_owners.values():
+            owners[0] = None
+            owners[1] = None
+        self._freeze_claimed.clear()
         if step_job_tuple is None:
             return
         issue, job = step_job_tuple
@@ -1163,7 +1246,8 @@ class MoePearlManager:
                     need_build.append(cl)
             elif cl.ctx.job != job:
                 cl.refresh_same_ancestor(job)
-                self.stats["compact_b_ancestor_reuses"] += 1
+                with self._win_lock:
+                    self.stats["compact_b_ancestor_reuses"] += 1
 
         if need_build:
             # All prior step ops are finished here (called at model forward start)
@@ -1335,6 +1419,67 @@ class MoePearlManager:
         )
         return sl, ctx
 
+    def _acquire_ring_slot_index(self, m_tok: int) -> int:
+        ring_count = self._step_ring_by_m.get(m_tok, 0)
+        self._step_ring_by_m[m_tok] = ring_count + 1
+        if not self.single_freeze_slot:
+            return ring_count
+        # Ping-pong 2 active slots + 1 freeze slot (~30.4 MiB vs ~385 MiB on 38L MoE).
+        # Wait for the slot launched 2 layers ago (while layer k-1 keeps GPU 100% busy).
+        ping_buf = ring_count & 1
+        owners = self._ping_owners.get(m_tok)
+        if owners is not None and owners[ping_buf] is not None:
+            prev_rec = owners[ping_buf]
+            self._ping_events[m_tok][ping_buf].synchronize()
+            if self.signal.doorbell():
+                prev_key = self.pool.step_pow_keys[prev_rec["slot"]].cpu().numpy().tobytes()
+                owned_hit = self.signal.take_owned_hit(prev_key)
+                if owned_hit is not None:
+                    # Record hit ownership BEFORE any GPU allocation so OOM never loses a valid win.
+                    prev_rec["captured_hit"] = owned_hit
+                    if m_tok not in self._freeze_claimed:
+                        try:
+                            freeze = self.pool.get_freeze_slot(m_tok, m_tok * self.topk)
+                            self.pool.copy_slot_into(prev_rec["retained"], freeze)
+                            prev_rec["retained"] = freeze
+                            self._freeze_claimed.add(m_tok)
+                        except Exception as exc:
+                            if is_oom_error(exc):
+                                torch.cuda.empty_cache()
+                                prev_rec["retained"] = self.pool.clone_slot_cpu(prev_rec["retained"])
+                            else:
+                                raise
+                    else:
+                        prev_rec["retained"] = self.pool.clone_slot_cpu(prev_rec["retained"])
+                    with self._win_lock:
+                        self.stats["freeze_slot_snapshots"] += 1
+            owners[ping_buf] = None
+        return ping_buf
+
+    def _drain_signal_slots(self, start_slot: int, end_slot: int) -> None:
+        if end_slot <= start_slot or not self.signal.doorbell():
+            return
+        try:
+            torch.cuda.current_stream(0).synchronize()
+            keys_host = self.pool.step_pow_keys[start_slot:end_slot].cpu().numpy()
+            for row in keys_host:
+                self.signal.take_owned_hit(row.tobytes())
+                if not self.signal.doorbell():
+                    break
+        except Exception:
+            pass
+
+    def _record_ping_owner(self, m_tok: int, ring_idx: int, rec: dict) -> None:
+        if not self.single_freeze_slot:
+            return
+        evs = self._ping_events.get(m_tok)
+        if evs is None:
+            evs = [torch.cuda.Event(), torch.cuda.Event()]
+            self._ping_events[m_tok] = evs
+            self._ping_owners[m_tok] = [None, None]
+        evs[ring_idx].record()
+        self._ping_owners[m_tok][ring_idx] = rec
+
     def try_apply(self, name: str, layer, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, shared_experts, shared_experts_input, layout, multi_window_cls):
         """Called from wrapped `Fp8MoEMethod.apply`. Returns `(served_y, receipts)` or `None` for native fallback."""
         if (
@@ -1345,6 +1490,7 @@ class MoePearlManager:
             or getattr(layer, "expert_map", None) is not None
             or getattr(layer, "apply_router_weight_on_input", False)
             or torch.cuda.is_current_stream_capturing()
+            or torch.cuda.current_stream(0) != torch.cuda.default_stream(0)
         ):
             return None
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -1353,12 +1499,49 @@ class MoePearlManager:
 
         cl = self.layers.get(name)
         if cl is None or cl.ctx is None or cl.ctx.job != self._step_job:
-            self.stats["declined_unprepared"] += 1
+            with self._win_lock:
+                self.stats["declined_unprepared"] += 1
             return None
 
         m_total = int(x.shape[0])
         if m_total < self.min_m:
             return None
+
+        cb_ok, cb_token = self.circuit_breaker.allow_launch_token()
+        if not cb_ok:
+            with self._win_lock:
+                self.stats["circuit_breaker_fallbacks"] += 1
+            return None
+
+        start_slot = self._step_slot
+        outcome_recorded = False
+        try:
+            res = self._try_apply_inner(name, cl, layer, x, topk_weights, topk_ids, layout, multi_window_cls)
+            if res is not None:
+                self.circuit_breaker.record_success(cb_token)
+                outcome_recorded = True
+            return res
+        except Exception as exc:
+            if is_oom_error(exc):
+                # Drain any partial-window HitSignal doorbell & clear ping owners created in this aborted call.
+                self._drain_signal_slots(start_slot, self._step_slot)
+                for owners in self._ping_owners.values():
+                    for idx in (0, 1):
+                        if owners[idx] is not None and owners[idx].get("slot", -1) >= start_slot:
+                            owners[idx] = None
+                torch.cuda.empty_cache()
+                self.circuit_breaker.record_failure(exc)
+                outcome_recorded = True
+                with self._win_lock:
+                    self.stats["oom_circuit_breaker_trips"] += 1
+                return None
+            raise
+        finally:
+            if not outcome_recorded:
+                self.circuit_breaker.release_probe(cb_token)
+
+    def _try_apply_inner(self, name: str, cl: MoeCompactLayer, layer, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, layout, multi_window_cls):
+        m_total = int(x.shape[0])
 
         # Single full-matrix window
         if not isinstance(layout, multi_window_cls):
@@ -1366,11 +1549,11 @@ class MoePearlManager:
                 return None
             slot = self._step_slot
             if slot >= self.pool.step_any_bad.shape[0]:
-                self.stats["declined_slot_limit"] += 1
+                with self._win_lock:
+                    self.stats["declined_slot_limit"] += 1
                 return None
-            ring_idx = self._step_ring_by_m.get(m_total, 0)
+            ring_idx = self._acquire_ring_slot_index(m_total)
             self._step_slot = slot + 1
-            self._step_ring_by_m[m_total] = ring_idx + 1
             out = torch.empty((m_total, self.k), dtype=torch.bfloat16, device=x.device)
             sl, ctx = self._run_mined_window(
                 cl, x, topk_weights, topk_ids, out,
@@ -1392,6 +1575,7 @@ class MoePearlManager:
                 "consumed": False,
                 "served": out,
             }
+            self._record_ping_owner(m_total, ring_idx, rec)
             return out, [rec]
 
         # Multi-window (e.g. M=4096 prefill + small decode tail)
@@ -1405,9 +1589,8 @@ class MoePearlManager:
             slot = self._step_slot
             if slot >= self.pool.step_any_bad.shape[0]:
                 break
-            ring_idx = self._step_ring_by_m.get(w.window, 0)
+            ring_idx = self._acquire_ring_slot_index(w.window)
             self._step_slot = slot + 1
-            self._step_ring_by_m[w.window] = ring_idx + 1
             lo, hi = w.start, w.start + w.window
             out_s = merged.narrow(0, lo, w.window)
             sl, ctx = self._run_mined_window(
@@ -1428,7 +1611,7 @@ class MoePearlManager:
                     topk_ids.narrow(0, lo, w.window),
                     out_s,
                 )
-            receipts.append({
+            rec = {
                 "name": name,
                 "layer": cl,
                 "ctx": ctx,
@@ -1441,7 +1624,9 @@ class MoePearlManager:
                 "layout": w,
                 "consumed": False,
                 "served": merged,
-            })
+            }
+            self._record_ping_owner(w.window, ring_idx, rec)
+            receipts.append(rec)
             covered.append((lo, hi))
         if not receipts:
             return None
@@ -1499,7 +1684,8 @@ class MoePearlManager:
         keys_host = self.pool.step_pow_keys[:max_slot].cpu().numpy()
         has_hit = self.signal.doorbell()
 
-        fam_meter = self.official.per_family.setdefault(MOE_FAMILY, Counter())
+        with self._win_lock:
+            fam_meter = self.official.per_family.setdefault(MOE_FAMILY, Counter())
 
         # Keep logical ledger bounded to the most recent 8 headers
         if len(self.seen_logical) > 8:
@@ -1515,8 +1701,10 @@ class MoePearlManager:
                 raise ArithmeticError(f"MoE projection {r['name']} was not consumed by downstream op")
             slot = r["slot"]
             if bad_host[slot] != 0:
-                self.stats["nonfinite_declined"] += 1
-                fam_meter["nonfinite_declined"] += 1
+                with self._win_lock:
+                    self.stats["nonfinite_declined"] += 1
+                    fam_meter["nonfinite_declined"] += 1
+                r.pop("captured_hit", None)
                 if has_hit:
                     self.signal.take_owned_hit(keys_host[slot].tobytes())
                     has_hit = self.signal.doorbell()
@@ -1579,23 +1767,25 @@ class MoePearlManager:
                 else:
                     credit_macs = (layer_macs * fresh_count) // m
 
-                self.stats["completed_launches"] += 1
-                self.stats[f"completed_m{m}"] += 1
-                self.stats["unique_macs"] += credit_macs
-                self.stats["whole_routed_rows"] += whole_rows
-                self.official.meter["unique_macs"] += credit_macs
-                self.official.meter["completed_matrices"] += 1
-                self.official.meter[f"completed_matrices_m{m}"] += 1
-                fam_meter["unique_macs"] += credit_macs
-                fam_meter["completed_matrices"] += 1
-                fam_meter[f"completed_matrices_m{m}"] += 1
+                with self._win_lock:
+                    self.stats["completed_launches"] += 1
+                    self.stats[f"completed_m{m}"] += 1
+                    self.stats["unique_macs"] += credit_macs
+                    self.stats["whole_routed_rows"] += whole_rows
+                    self.official.meter["unique_macs"] += credit_macs
+                    self.official.meter["completed_matrices"] += 1
+                    self.official.meter[f"completed_matrices_m{m}"] += 1
+                    fam_meter["unique_macs"] += credit_macs
+                    fam_meter["completed_matrices"] += 1
+                    fam_meter[f"completed_matrices_m{m}"] += 1
 
-                if has_hit:
+                hit = r.pop("captured_hit", None)
+                if hit is None and has_hit:
                     pow_key_b = keys_host[slot].tobytes()
                     hit = self.signal.take_owned_hit(pow_key_b)
-                    if hit is not None:
-                        self._handle_hit(r, hit, fresh_flags, fam_meter)
-                        has_hit = self.signal.doorbell()
+                    has_hit = self.signal.doorbell()
+                if hit is not None:
+                    self._handle_hit(r, hit, fresh_flags, fam_meter)
 
         self.end_step()
 
@@ -1626,12 +1816,14 @@ class MoePearlManager:
             try:
                 cur_issue, cur_job = self.official.reader.get()
             except Exception:
-                self.stats["stale_hits"] += 1
-                self.official.meter["stale_hits"] += 1
+                with self._win_lock:
+                    self.stats["stale_hits"] += 1
+                    self.official.meter["stale_hits"] += 1
                 return
             if bytes(cur_job.incomplete_header_bytes) != r["header_bytes"] or cur_issue["height"] != issue["height"]:
-                self.stats["stale_hits"] += 1
-                self.official.meter["stale_hits"] += 1
+                with self._win_lock:
+                    self.stats["stale_hits"] += 1
+                    self.official.meter["stale_hits"] += 1
                 return
 
         a_inner = tuple(tile_indices(cfg.tile_rows, int(hit.tile_row)))
@@ -1648,106 +1840,137 @@ class MoePearlManager:
         expert_rows = moe_info.expert_rows()
         a_global = tuple(expert_rows[i] for i in a_inner)
         if fresh_flags is not None and not all(fresh_flags[idx] for idx in a_global):
-            self.stats["filtered_duplicate_hits"] += 1
-            self.official.meter["filtered_duplicate_or_fallback_hits"] += 1
+            with self._win_lock:
+                self.stats["filtered_duplicate_hits"] += 1
+                self.official.meter["filtered_duplicate_or_fallback_hits"] += 1
             return
 
-        self.stats["original_difficulty_hits"] += 1
-        self.official.meter["original_difficulty_hits"] += 1
+        with self._win_lock:
+            self.stats["original_difficulty_hits"] += 1
+            self.official.meter["original_difficulty_hits"] += 1
 
         b_global = tuple(int(hit.group_id) * self.n_e + c for c in b_local)
-        codes_cpu = sl.codes.cpu()
-        scales_cpu = sl.scales.cpu()
-        comm_a = commit_planes_for_leaf([codes_cpu, scales_cpu], ctx.key_a, activation_leaf(cfg))
-        exp_key = derive_a_keys(
-            comm_a.digest, ctx.seed_b, ctx.key_a, cfg.p_a(r["m"]), routing_comm_bytes
-        ).jackpot_key
-        if exp_key != hit.commitment_hash_A:
-            self.stats["key_mismatch_hits"] += 1
-            return
-
-        # Reconstruct B commitment on demand (rare winning hit only!)
+        codes_cpu = sl.codes.cpu().clone()
+        scales_cpu = sl.scales.cpu().clone()
+        # Reconstruct B commitment on CUDA on the calling thread before CPU-only handover.
         b_codes_cpu, b_scales_cpu = cl.rebuild_b_planes_cpu()
         anchor = ctx.anchor
-        comm_b = commit_planes_for_leaf([b_codes_cpu, b_scales_cpu], anchor.key_b, anchor.leaf)
-
-        # Intermediate ancestor chain (parent-first, excluding anchor.ancestor itself)
         anc_list = list(job.ancestor_headers)
         try:
             anc_idx = anc_list.index(anchor.ancestor)
         except ValueError:
-            self.stats["stale_ancestor_hits"] += 1
+            with self._win_lock:
+                self.stats["stale_ancestor_hits"] += 1
             return
         anc_chain = tuple(anc_list[:anc_idx])
+        layer_name = r["name"]
+        m_rows = int(r["m"])
+        hdr_bytes = bytes(r["header_bytes"])
+        key_a = bytes(ctx.key_a)
+        seed_b = bytes(ctx.seed_b)
+        hit_comm_a = bytes(hit.commitment_hash_A)
+        hit_group = int(hit.group_id)
+        hit_m = int(hit.m)
+        hit_tile_row = int(hit.tile_row)
+        hit_tile_col = int(hit.tile_column)
 
-        opening = OpenedBlockInfo(
-            a_row_indices=a_global,
-            b_column_indices=b_global,
-            a_codes=codes_cpu,
-            a_scales=scales_cpu,
-            b_codes=b_codes_cpu,
-            b_scales=b_scales_cpu,
-            mining_config=cfg,
-            b_commitment=PrebuiltCommitment(comm_b, anchor.key_b),
-            a_commitment=PrebuiltCommitment(comm_a, ctx.key_a),
-            moe=moe_info,
-            b_ancestor_header=anchor.ancestor,
-        )
-        inc_hdr = pearl_mining.IncompleteBlockHeader.from_bytes(r["header_bytes"])
-        plain = create_proof(opening, inc_hdr, anchor.ancestor, ancestor_chain=anc_chain)
-        ok, msg = pearl_mining.verify_plain_proof_for_cert_version(4, inc_hdr, plain)
-        del b_codes_cpu, b_scales_cpu, comm_b, opening
-        if not ok:
-            self.stats["policy_filtered_hits"] += 1
-            self.official.meter["policy_filtered_hits"] += 1
-            return
+        def _finish_cpu_opening():
+            comm_a = commit_planes_for_leaf([codes_cpu, scales_cpu], key_a, activation_leaf(cfg))
+            exp_key = derive_a_keys(
+                comm_a.digest, seed_b, key_a, cfg.p_a(m_rows), routing_comm_bytes
+            ).jackpot_key
+            if exp_key != hit_comm_a:
+                with self._win_lock:
+                    self.stats["key_mismatch_hits"] += 1
+                return None
 
-        raw = bytes(plain.to_bytes())
-        meta = {
-            "layer": r["name"],
-            "family": MOE_FAMILY,
-            "is_moe": True,
-            "experts": self.experts,
-            "expert_index": int(hit.group_id),
-            "expert_rows": int(hit.m),
-            "shape_mnk": [r["m"], self.n_stacked, self.k],
-            "mnk": [r["m"], self.n_stacked, self.k],
-            "n_per_expert": self.n_e,
-            "tile": [int(hit.tile_row), int(hit.tile_column)],
-            "tile_shape": [int(cfg.tile_rows), int(cfg.tile_cols)],
-            "ancestor_depth": anc_idx + 1,
-            "verify_message": str(msg),
-        }
-        saved = save_candidate(self.official.output, raw, meta, issue)
-        self.stats["verified_openings"] += 1
-        self.official.meter["verified_openings"] += 1
-        fam_meter["verified_openings"] += 1
-        rec_out = {
-            "name": r["name"],
-            "family": MOE_FAMILY,
-            "is_moe": True,
-            "experts": self.experts,
-            "expert_index": int(hit.group_id),
-            "shape_mnk": [r["m"], self.n_stacked, self.k],
-            "mnk": [r["m"], self.n_stacked, self.k],
-            "path": str(saved),
-            "bytes": len(raw),
-        }
-        self.proofs_saved.append(rec_out)
-        self.official.proofs_saved.append(rec_out)
+            comm_b = commit_planes_for_leaf([b_codes_cpu, b_scales_cpu], anchor.key_b, anchor.leaf)
+            opening = OpenedBlockInfo(
+                a_row_indices=a_global,
+                b_column_indices=b_global,
+                a_codes=codes_cpu,
+                a_scales=scales_cpu,
+                b_codes=b_codes_cpu,
+                b_scales=b_scales_cpu,
+                mining_config=cfg,
+                b_commitment=PrebuiltCommitment(comm_b, anchor.key_b),
+                a_commitment=PrebuiltCommitment(comm_a, key_a),
+                moe=moe_info,
+                b_ancestor_header=anchor.ancestor,
+            )
+            inc_hdr = pearl_mining.IncompleteBlockHeader.from_bytes(hdr_bytes)
+            plain = create_proof(opening, inc_hdr, anchor.ancestor, ancestor_chain=anc_chain)
+            ok, msg = pearl_mining.verify_plain_proof_for_cert_version(4, inc_hdr, plain)
+            if not ok:
+                with self._win_lock:
+                    self.stats["policy_filtered_hits"] += 1
+                    self.official.meter["policy_filtered_hits"] += 1
+                return None
+
+            raw = bytes(plain.to_bytes())
+            meta = {
+                "layer": layer_name,
+                "family": MOE_FAMILY,
+                "is_moe": True,
+                "experts": self.experts,
+                "expert_index": hit_group,
+                "expert_rows": hit_m,
+                "shape_mnk": [m_rows, self.n_stacked, self.k],
+                "mnk": [m_rows, self.n_stacked, self.k],
+                "n_per_expert": self.n_e,
+                "tile": [hit_tile_row, hit_tile_col],
+                "tile_shape": [int(cfg.tile_rows), int(cfg.tile_cols)],
+                "ancestor_depth": anc_idx + 1,
+                "verify_message": str(msg),
+            }
+            saved = save_candidate(self.official.output, raw, meta, issue)
+            rec_out = {
+                "name": layer_name,
+                "family": MOE_FAMILY,
+                "is_moe": True,
+                "experts": self.experts,
+                "expert_index": hit_group,
+                "shape_mnk": [m_rows, self.n_stacked, self.k],
+                "mnk": [m_rows, self.n_stacked, self.k],
+                "path": str(saved),
+                "bytes": len(raw),
+            }
+            with self._win_lock:
+                self.stats["verified_openings"] += 1
+                self.official.meter["verified_openings"] += 1
+                fam_meter["verified_openings"] += 1
+                self.proofs_saved.append(rec_out)
+                self.official.proofs_saved.append(rec_out)
+            return rec_out
+
+        use_async = os.environ.get("PEARL_ASYNC_WIN_HANDOVER", "1").strip().lower() not in ("0", "false", "no", "off")
+        if use_async:
+            fut = self.win_handover.submit(_finish_cpu_opening)
+            if fut is None:
+                _finish_cpu_opening()
+        else:
+            _finish_cpu_opening()
 
     def end_step(self):
+        self._drain_signal_slots(0, self._step_slot)
         self._step_slot = 0
         self._step_ring_by_m.clear()
         self._step_receipts.clear()
         self._step_ready = False
         self._step_issue = None
         self._step_job = None
+        for owners in self._ping_owners.values():
+            owners[0] = None
+            owners[1] = None
+        self._freeze_claimed.clear()
 
     def report(self) -> dict:
         passed = sum(1 for v in self.quality.values() if v.get("passed"))
         min_cos = min((v["cosine_vs_native"] for v in self.quality.values()), default=None)
         max_rel = max((v["rel_l2_vs_native"] for v in self.quality.values()), default=None)
+        with self._win_lock:
+            counters_snap = dict(self.stats)
+            proofs_snap = list(self.proofs_saved)
         return {
             "enabled": True,
             "layers_selected": len(self.ordered),
@@ -1755,21 +1978,26 @@ class MoePearlManager:
             "layers_resident": sum(1 for cl in self.ordered if cl.ctx is not None),
             "shape_enke": [self.experts, self.n_e, self.k, self.topk],
             "min_m": self.min_m,
+            "single_freeze_slot": self.single_freeze_slot,
+            "b_prep_backend": self.b_prep_backend,
             "reserve_gib": round(self.reserve_bytes / GIB, 2),
             "compact_b_gib": round(sum(cl.bytes_retained for cl in self.ordered) / GIB, 3),
             "workspace_and_ring_gib": round(self.pool.bytes_allocated() / GIB, 3),
             "last_prep_s": round(self._last_prep_s, 3),
-            "counters": dict(self.stats),
+            "counters": counters_snap,
+            "circuit_breaker": self.circuit_breaker.snapshot(),
+            "win_handover": self.win_handover.snapshot(),
             "fidelity": {
                 "checked": len(self.quality),
                 "passed": passed,
                 "min_cosine_vs_native": min_cos,
                 "max_rel_l2_vs_native": max_rel,
             },
-            "proofs_saved": list(self.proofs_saved),
+            "proofs_saved": proofs_snap,
         }
 
     def close(self):
+        self.win_handover.close()
         for cl in self.ordered:
             cl.release()
         self.pool.clear()

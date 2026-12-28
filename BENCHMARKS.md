@@ -1,4 +1,4 @@
-# Cyberminer v0.9.8 技术说明与实测 / Technical Notes & Measurements
+# Cyberminer v0.9.9 技术说明与实测 / Technical Notes & Measurements
 
 *本文件面向开发者、复测者与 Agent，集中记录编译安装、矿池 / Solo 启动命令、免 root 硬件遥测、完整参数、测量口径、内核实现细节与证明验收；概览见根目录 [`README.md`](README.md)。*
 
@@ -36,11 +36,14 @@ python3 -B fp8miner.py pool --preset eco-l2b-k2 \
 
 *需要更低板耗与更凉显存/核心（同频省 `-6.6 ~ -7.1 W`）可选 `--preset eco-l2b-k2-224` 或 `eco-l2b-224`；需要更短单题周期可选 `--preset testnet2-eco`（`131,072×147,456×6,144`，单题 `~1.20 s`，`98.8 TH/s`）；`eco` / `speed` / `eco-k4` / `eco-l2b*` 全尺寸预设在 `pool` 模式下默认采用双槽流水线流式吐票（`--stream-hits` + `--cancel-file`），每完成一个行条带/宏面板即异步纯 CPU 开叶提交，换块时在 `~1–2` 个条带内中断并保留 VRAM 缓冲池常驻。*
 
-**Solo 挖矿 / Local Gateway**（本地官方网关 Unix socket）：
+**Solo / Pool 本地网关 (`pearl-gateway`)**（支持 Unix socket 或严格本机回环 TCP `127.0.0.1:PORT` / `[::1]:PORT`，自动兼容 Solo 与 Pool 模式多份额提交、`nbits_override` 份额级验证、`-32000` stale/队列满非致命续挖、`0.1 s` 轮询切块与 `incrementInnerHashCounter` 算力上报）：
 
 ```sh
 python3 -B fp8miner.py mine --preset eco-l2b-k2 \
   --socket "$PEARL_GATEWAY_SOCKET" --native-dir "$PEARL_NATIVE_DIR" --work-dir runs
+# 或本机回环 TCP（例如 pearl-gateway 监听 127.0.0.1:8765）
+python3 -B fp8miner.py mine --preset eco-l2b-k2 \
+  --socket 127.0.0.1:8765 --native-dir "$PEARL_NATIVE_DIR" --work-dir runs
 ```
 
 ### 0.1 免 root 实时硬件遥测 (`gpu_telemetry.py`)
@@ -134,21 +137,35 @@ Cyberminer | scan complete | last scan 92.02 TH/s | session avg 92.02 TH/s | sca
 - **8-Warp `256×224` (`16×112`) 三阶段流水线引擎 (`src/wide_l2b_w8_224_sm120.cuh`, `src/direct_main.cuh`)**：
   1. `prep_a_strip_w8_lds128<CachedEa>`：`rg`-outer 布局、`__launch_bounds__(256, 4)`、`144 CTAs` 满占用（`REG:62–64 STACK:0 LOCAL:0`, `STL=0 LDL=0`），条带准备仅 `0.010–0.017 ms`；
   2. `scan_wide_l2b_w8_224<S, KSteps>`：纯 8-warp `REG:255`、预计算 `s_tma_a[32]/s_tma_b[32]/s_fold_base[32]` 消除主循环全部 `__syncthreads()`、4×4 蝶形跨通道 `w8_fold_16x112_to_global`（`SHFL` 从 `897` 降至 `225`，`st.global.wb.u32` 保热 L2，折叠额外开销仅 `+0.97%–1.01%`），`QMMA.Rb.reuse` 高达 **`69.2%–70.1%`**；
-  3. `hash_16x112_strip`：`128` 线程 `4×uint4` (`LDG.128`) 合并读取（`REG:46 STACK:0`），借助 ping-pong 双缓冲 `fold_buf[2]` 在独立 `cudaStreamNonBlocking` `hash_stream` 上与下一条带 `prep_a` 异步重叠，哈希与收尾净开销压至 **`0.004 ms`**。
+  3. `hash_16x112_strip`：`128` 线程 `4×uint4` (`LDG.128`) 合并读取（`REG:48 STACK:0`），借助 ping-pong 双缓冲 `fold_buf[2]` 在独立 `cudaStreamNonBlocking` `hash_stream` 上与下一条带 `prep_a` 异步重叠，哈希与收尾净开销压至 **`0.004 ms`**。
 - **原生合法 SASS 静态补丁 (`patch_sass.py`, `build.sh`)**：16 指令前瞻 `QMMA.SF` `Rb.reuse`（bit 59）+ CUTLASS 校验 `SPAN_FIX` 泛化 stall 转移；发货二进制锁定 `BRA=0`、`SASS_BAD=0` 零异常策略。
 - **纯匀质 `k32` 块零符号翻转操作数 (`src/job_generator.cuh`, `native_job.py`)**：`k20-BLK148-AP`（`case 309`, `pat=54`, 100% ALLPOS, `77% e19`, `18.2σ`）与 `k38-saw5-b4-revP3`（`case 253`, `pat=44`, `93.8% e19`, `11.1σ`）经 21 模式 × 3 种子 × A/B 共 `126/126` C++/Python 逐字节一致，且 `L2`/`peak`/`c4` 跨全部 $2^{256}$ 种子严格不变。
 - **纯 CPU `.cut` 检查点开叶 & 轻量 Stratum V4 客户端 (`stratum_miner.py`)**：`pool` / `mine` 默认启用 `PEARL_PROOF_CHECKPOINTS=1`，`pearl-fp8-open` 仅耗时 **`16–24 ms`** 且峰值显存 **`0 B`**；`build.sh` 支持 `PEARL_STATIC_CXX=1` 静态链接 `libstdc++` / `libgcc` 并剥离构建路径与调试符号。
 
-### 内核资源占用 / `cuobjdump` (`v0.9.8`, `BRA=0`, `SASS_BAD=0`)
+- **SM120a v0.9.9 底层指令与流水线升级**：
+  - **零膨胀 BLAKE3 `LEA.HI` + 并行 `PRMT` 融合 (`src/ticket_filter.cuh`, `src/job_generator.cuh`)**：在保持 12 指令/G 严格零指令膨胀的前提下，将 `rotr16`/`rotr8` 融合为并行 `LEA.HI` + `PRMT`（`scan_wide_l2b_s2_zb_lds128` 实测 `-16` 条指令、`REG:168 STACK:0`）；
+  - **高速噪声生成与原生 `PRMT` 规约 (`src/noise_math.cuh`, `src/prep_inputs.cuh`, `src/finite_mix.cuh`)**：`dp4a` + `sqrt.approx` + `bf16x2` + `cvt.rn.satfinite.e4m3x2.f32` 将 `pearl_noise::generate_kernel` 寄存器占用从 `79` 降至 **`38`（2× 占用率，`STACK:0`）**，并以原生 `prmt` + `max/min.s16x2` 取代软件模拟 `__vabs4`/`__vmaxu4`；
+  - **可选 Blackwell PDL (`PEARL_W8_PDL`, `src/wide_l2b_w8_224_sm120.cuh`)**：支持 `griddepcontrol.wait` (`ACQBULK`) / `griddepcontrol.launch_dependents` (`PREEXIT`) 流水重叠；实卡配对 A-B 显示 `PDL=0` 在全部三档能效 (`TH/W`) 略胜（`-0.10 ~ -0.21 W`），故默认关闭以保能效，`PEARL_W8_PDL=1` 可按需开启（`+0.01 ~ +0.11 TH/s`）；
+  - **安全逆序退场 (`oc_ctrl.py`)**：退出还原时强制先清零 NVML VF 偏置再恢复 RM 时钟/电压域，且在解锁核心频率后不再向未锁频 GPU 重加高正 VF 偏置，消除退场瞬间高偏置叠加风险。
+
+### 内核资源占用 / `cuobjdump` (`v0.9.9`, `BRA=0`, `SASS_BAD=0`)
 
 | 内核 / Kernel | 寄存器 / REG | 栈 / STACK | Static SMEM | `LOCAL` | `QMMA.SF` | `Rb.reuse` | `STL / LDL` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `scan_wide_l2b_w8_224<2, {32,48,60}>` (`256×224`, `16×112`) | **255** | 8 | 2,048 B | **0** | 896 | **628 (70.1%)** | `2 / 6` (`STL64=0`) |
-| `scan_wide_l2b_w8_224<3, {48,60}>` (`256×224`, `16×112`) | **255** | 8 | 2,048 B | **0** | 1,344 | **930 (69.2%)** | `5 / 18` (`STL64=0`) |
-| `prep_a_strip_w8_lds128<0/1>` (`256×224` Stage 1) | **64 / 62** | **0** | 1,024 B | **0** | — | — | **`0 / 0`** |
-| `hash_16x112_strip` (`256×224` Stage 3, `4×uint4`) | **46** | **0** | 1,024 B | **0** | — | — | **`0 / 0`** |
-| `scan_wide_l2b_s2_zb_lds128<96, 0, 0>` (`256×192`, `16×96`) | **168** | **0** | 2,048 B | **0** | 576 | 315 (54.7%) | **`0 / 0`** |
-| `scan_wide_l2b_s2_zb_lds128_2d<96, 0, 0>` (`256×192`, `16×96`) | **168** | **0** | 2,048 B | **0** | 576 | 328 (56.9%) | **`0 / 0`** |
+| `scan_wide_l2b_w8_224<2, {32,48,60}, PDL>` (`256×224`, `16×112`) | **255** | 8 | 2,048 B | **0** | 896 | **628 (70.1%)** | `2 / 6` (`STL64=0`) |
+| `scan_wide_l2b_w8_224<3, {48,60}, PDL>` (`256×224`, `16×112`) | **255** | 8 | 2,048 B | **0** | 1,344 | **929 (69.1%)** | `5 / 18` (`STL64=0`) |
+| `prep_a_strip_w8_lds128<0/1, PDL>` (`256×224` Stage 1) | **64 / 63** | **0** | 1,024 B | **0** | — | — | **`0 / 0`** |
+| `hash_16x112_strip` (`256×224` Stage 3, `4×uint4`) | **48** | **0** | 1,024 B | **0** | — | — | **`0 / 0`** |
+| `scan_wide_l2b_s2_zb_lds128<96, 1, 2>` (`256×192`, `16×96`) | **168** | **0** | 2,048 B | **0** | 576 | 315 (54.7%) | **`0 / 0`** |
+| `pearl_noise::generate_kernel` (噪声核, `v0.9.8: 79 REG`) | **38** | **0** | 1,024 B | **0** | — | — | **`0 / 0`** |
+
+### `v0.9.9` 实卡逐比特差分与配对 A-B 验收（RTX 5060 Ti 8 GB, `615.71.09`, 0 新增 Xid）
+
+- **全路径逐比特差分 (`v0.9.9` vs `v0.9.8`)**: `9/9` 扫描路径（`eco-l2b-k2-224` `PDL=1/0/CachedEa=0`、`eco-l2b-224` `PDL=1/0`、`eco-l2b-k2` `default/CachedEa=0`、`eco-l2b`、`stock-k6` 原生 `PRMT`）全部 `roots` 与 `hits`（含 `tile`/`fold`/`digest`）逐比特一致；`pearl-fp8-open` 实卡打开 `16×112`（`336,441 B`）与 `16×96`（`294,521 B`）证明与 `v0.9.8` 逐字节完全一致。
+- **配对 2-Job 稳态实测摘要**（同机同卡三档 `--eco-level crown/deep/sweet --apply-clocks`，`0` 新增 Xid）：
+  - `deep` (`2,580/+555 vc=-2.5`): `eco-l2b-k2` **`92.09 TH/s @ 90.82 / 90.52 W (1.0140 TH/W)`**（较同场 `v0.9.8` 省 `-1.47 W`）；`eco-l2b-k2-224` `PDL=0` **`85.10 TH/s @ 83.07 W (1.0245 TH/W)`**（`PDL=1`: `85.13 TH/s @ 83.17 W`）。
+  - `sweet` (`2,745/+510 vc=0`): `eco-l2b-k2` **`98.34 TH/s @ 101.59 W`**（同场 `v0.9.8`: `98.23 TH/s @ 101.14 W`）；`eco-l2b-k2-224` `PDL=0` **`90.48 TH/s @ 93.86 W (0.9639 TH/W)`**（`PDL=1`: `90.59 TH/s @ 94.07 W`）。
+  - `crown` (`1,740/+675 vc=-20`, 0-RPM): `eco-l2b` `62.02 TH/s @ 37.59 W (1.6497 TH/W)`；`eco-l2b-224` `PDL=0` `57.46 TH/s @ 36.17 W (1.5889 TH/W)`（`PDL=1`: `57.47 TH/s @ 36.31 W`）。
 
 ### 端到端真卡扫描 + 离线证明核验 / End-to-End GPU Proof Verification
 

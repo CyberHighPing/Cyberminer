@@ -67,15 +67,58 @@ PRL_NOISE_FN uint8_t fp8_rne(float value) {
 #endif
 }
 
+// Fast exact integer floor(sqrt(n)) for n <= 2^29 (exact in FP32 since n = sum << 10, sum <= 2^19).
+// sqrt.approx.ftz.f32 has max error < 1 ULP (< 0.002 for r <= 23170), so at most +/-1 correction is needed.
+#ifdef __CUDACC__
+__device__ __forceinline__ uint32_t fast_floor_sqrt_29(uint32_t n) {
+    float s;
+    asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(s) : "f"(float(n)));
+    uint32_t r = uint32_t(s);
+    if (r * r > n) --r;
+    if ((r + 1u) * (r + 1u) <= n) ++r;
+    return r;
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+__device__ __forceinline__ uint32_t noise_pack_word_bf16x2(uint32_t w, uint32_t gain2) {
+    const uint32_t p0 = __byte_perm(w, 0u, 0x4140u);
+    const uint32_t p1 = __byte_perm(w, 0u, 0x4342u);
+    uint32_t x0, x1, y0, y1;
+    asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(x0) : "r"((p0 & 0x007f007fu) | 0x43004300u), "r"(0x42fe42feu));
+    asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(x1) : "r"((p1 & 0x007f007fu) | 0x43004300u), "r"(0x42fe42feu));
+    x0 |= (p0 & 0x00800080u) << 8;
+    x1 |= (p1 & 0x00800080u) << 8;
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(y0) : "r"(x0), "r"(gain2));
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(y1) : "r"(x1), "r"(gain2));
+    unsigned short e0, e1;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;"
+        : "=h"(e0) : "f"(__uint_as_float(y0 & 0xffff0000u)), "f"(__uint_as_float(y0 << 16)));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;"
+        : "=h"(e1) : "f"(__uint_as_float(y1 & 0xffff0000u)), "f"(__uint_as_float(y1 << 16)));
+    return uint32_t(e0) | (uint32_t(e1) << 16);
+}
+#endif
+#endif
+
 PRL_NOISE_FN void normalize_digest(const uint32_t digest[8],uint32_t out[8]) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    uint32_t sum = 0u;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t m = (digest[j] & 0x7f7f7f7fu) + 0x01010101u;
+        asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(sum) : "r"(m), "r"(m), "r"(sum));
+    }
+    const float denom = round_bf16(float(fast_floor_sqrt_29(sum << 10)));
+    const float gain = round_bf16(__fdiv_rn(8192.f, denom));
+    const uint32_t g16 = __float_as_uint(gain) >> 16;
+    const uint32_t gain2 = g16 | (g16 << 16);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        out[j] = noise_pack_word_bf16x2(digest[j], gain2);
+    }
+#else
     uint32_t sum=0;
-#ifdef __CUDACC__
-#pragma unroll
-#endif
     for(int j=0;j<8;++j) {
-#ifdef __CUDACC__
-#pragma unroll
-#endif
         for(int i=0;i<4;++i) {
             // Absolute coefficient lies in [1,128], even for byte 0x80.
             const uint32_t magnitude=((digest[j]>>(8*i))&127u)+1u;
@@ -84,18 +127,12 @@ PRL_NOISE_FN void normalize_digest(const uint32_t digest[8],uint32_t out[8]) {
     }
     const float denom=round_bf16(float(floor_sqrt(sum<<10)));
 #if defined(__CUDA_ARCH__)
-    const float gain=round_bf16(__fdiv_rn(8192.f,denom));
+    const float gain=round_bf16(__fdiv_rn(8192.f, denom));
 #else
     const float gain=round_bf16(8192.f/denom);
 #endif
-#ifdef __CUDACC__
-#pragma unroll
-#endif
     for(int j=0;j<8;++j) {
         uint32_t packed=0;
-#ifdef __CUDACC__
-#pragma unroll
-#endif
         for(int i=0;i<4;++i) {
             const uint32_t u=(digest[j]>>(8*i))&255u;
             const int abs=int((u&127u)+1u);
@@ -105,6 +142,7 @@ PRL_NOISE_FN void normalize_digest(const uint32_t digest[8],uint32_t out[8]) {
         }
         out[j]=packed;
     }
+#endif
 }
 
 // For <BBI58x> the index straddles the first two little-endian message words.

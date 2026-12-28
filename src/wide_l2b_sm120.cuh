@@ -25,7 +25,7 @@ __device__ __forceinline__ void l2b_fence_acq_gpu() {
 }
 
 __device__ __forceinline__ void l2b_atom_rel_inc(Word* p) {
-    asm volatile("atom.global.release.gpu.add.u32 _, [%0], 1;" :: "l"(p) : "memory");
+    asm volatile("red.global.release.gpu.add.u32 [%0], 1;" :: "l"(p) : "memory");
 }
 
 __device__ __forceinline__ void wg2_gen_ea_row(
@@ -61,16 +61,15 @@ __device__ __forceinline__ void wg2_gen_ea_row(
     const Word lo = a ^ c;
     const Word hi = b ^ d;
     Word sum = 0u;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const Word u0 = ((lo >> (8 * i)) & 127u) + 1u;
-        const Word u1 = ((hi >> (8 * i)) & 127u) + 1u;
-        sum += u0 * u0 + u1 * u1;
-    }
+    const Word mlo = (lo & 0x7f7f7f7fu) + 0x01010101u;
+    const Word mhi = (hi & 0x7f7f7f7fu) + 0x01010101u;
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(sum) : "r"(mlo), "r"(mlo), "r"(sum));
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(sum) : "r"(mhi), "r"(mhi), "r"(sum));
     sum += __shfl_xor_sync(0xffffffffu, sum, 1, 4);
     sum += __shfl_xor_sync(0xffffffffu, sum, 2, 4);
-    const float denom = pearl_prep::bf_round(float(pearl_noise::floor_sqrt(sum << 10)));
+    const float denom = pearl_prep::bf_round(float(pearl_noise::fast_floor_sqrt_29(sum << 10)));
     const float gain = pearl_prep::bf_round(__fdiv_rn(8192.f, denom));
+    // Low-register packing keeps 32-reg wg2 (CachedEa=false) at STACK:0 LOCAL:0.
     Word p0 = 0u, p1 = 0u;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -136,7 +135,7 @@ __device__ __forceinline__ void wg2_prep_one_strip(
                     asm volatile("nanosleep.u32 %0;" :: "r"(ns));
                     if (ns < 32768u) ns <<= 1;
                 }
-                (void)l2b_ld_acq_u32(dp);
+                while (l2b_ld_acq_u32(dp) < need) {}
             }
         }
         asm volatile("bar.sync 1, 96;" ::: "memory");
@@ -222,7 +221,7 @@ __device__ __forceinline__ void wg2_prep_one_strip(
                         const float lo0 = __fmaf_rn(v0, la.r_uni.beta, ar.x);
                         const float hi0 = __fmaf_rn(v1, la.r_uni.beta, ar.y);
                         const Word fb0 = __shfl_sync(0xffffffffu, __float_as_uint(lo0), lane & ~1);
-                        const Word p0 = Word(finite_mix::finish_pair(lo0, hi0, ((fb0 >> 8) & 127u) < 112, la.r_uni));
+                        const Word p0 = Word(finite_mix::finish_pair(lo0, hi0, ((~fb0) & 0x7000u) != 0u, la.r_uni));
                         const Word w0l = p0 | (__shfl_xor_sync(0xffffffffu, p0, 1) << 16);
                         const Word w0h = __shfl_xor_sync(0xffffffffu, w0l, 2);
                         const Word g0l = __shfl_sync(0xffffffffu, w0l, b4);
@@ -233,7 +232,7 @@ __device__ __forceinline__ void wg2_prep_one_strip(
                         const float lo1 = __fmaf_rn(v2, la.r_uni.beta, ar.x);
                         const float hi1 = __fmaf_rn(v3, la.r_uni.beta, ar.y);
                         const Word fb1 = __shfl_sync(0xffffffffu, __float_as_uint(lo1), lane & ~1);
-                        const Word p1 = Word(finite_mix::finish_pair(lo1, hi1, ((fb1 >> 8) & 127u) < 112, la.r_uni));
+                        const Word p1 = Word(finite_mix::finish_pair(lo1, hi1, ((~fb1) & 0x7000u) != 0u, la.r_uni));
                         const Word w1l = p1 | (__shfl_xor_sync(0xffffffffu, p1, 1) << 16);
                         const Word w1h = __shfl_xor_sync(0xffffffffu, w1l, 2);
                         const Word g1l = __shfl_sync(0xffffffffu, w1l, b4);
@@ -250,11 +249,11 @@ __device__ __forceinline__ void wg2_prep_one_strip(
                     const float lo0 = __fmaf_rn(v0, la.r_uni.beta, ar.x);
                     const float hi0 = __fmaf_rn(v1, la.r_uni.beta, ar.y);
                     const Word fb0 = __shfl_sync(0xffffffffu, __float_as_uint(lo0), lane & ~1);
-                    const unsigned short p0 = finite_mix::finish_pair(lo0, hi0, ((fb0 >> 8) & 127u) < 112, la.r_uni);
+                    const unsigned short p0 = finite_mix::finish_pair(lo0, hi0, ((~fb0) & 0x7000u) != 0u, la.r_uni);
                     const float lo1 = __fmaf_rn(v2, la.r_uni.beta, ar.x);
                     const float hi1 = __fmaf_rn(v3, la.r_uni.beta, ar.y);
                     const Word fb1 = __shfl_sync(0xffffffffu, __float_as_uint(lo1), lane & ~1);
-                    const unsigned short p1 = finite_mix::finish_pair(lo1, hi1, ((fb1 >> 8) & 127u) < 112, la.r_uni);
+                    const unsigned short p1 = finite_mix::finish_pair(lo1, hi1, ((~fb1) & 0x7000u) != 0u, la.r_uni);
                     Byte* dst = la.a_ring + base_row + Word((lane & 3) * 2) + Word(col_g & ~127) * 256u + Word(col_g & 127);
                     asm volatile("st.global.wb.u16 [%0], %1;" :: "l"(dst), "h"(p0) : "memory");
                     asm volatile("st.global.wb.u16 [%0], %1;" :: "l"(dst + 1024u), "h"(p1) : "memory");
@@ -290,7 +289,7 @@ __device__ __forceinline__ void l2b_warp8_producer(
             asm volatile("nanosleep.u32 %0;" :: "r"(ns));
             if (ns < 4096u) ns <<= 1;
         }
-        (void)l2b_ld_acq_u32(rp);
+        while (l2b_ld_acq_u32(rp) < need) {}
         const int slot_gm0 = slot * la.gm_step;
 #pragma unroll 1
         for (int u = 0; u < la.tiles_per_sm; ++u) {
@@ -409,6 +408,7 @@ __global__ __launch_bounds__(384, 1) void scan_wide_l2b_s3_zb(
                 }
             }
         }
+        asm volatile("exit;" ::: "memory");
         return;
     }
 
@@ -510,6 +510,7 @@ __global__ __launch_bounds__(384, 1) void scan_wide_l2b_s2(
                 }
             }
         }
+        asm volatile("exit;" ::: "memory");
         return;
     }
 
@@ -609,6 +610,7 @@ __global__ __launch_bounds__(384, 1) void scan_wide_l2b_s2_zb(
                 }
             }
         }
+        asm volatile("exit;" ::: "memory");
         return;
     }
 
@@ -690,7 +692,7 @@ __device__ __forceinline__ void wg2_prep_one_strip_lds128(
                     asm volatile("nanosleep.u32 %0;" :: "r"(ns));
                     if (ns < 32768u) ns <<= 1;
                 }
-                (void)l2b_ld_acq_u32(dp);
+                while (l2b_ld_acq_u32(dp) < need) {}
             }
         }
         asm volatile("bar.sync 1, 96;" ::: "memory");
@@ -719,9 +721,10 @@ __device__ __forceinline__ void wg2_prep_one_strip_lds128(
     const int w_end = ((wid + 1) * total_cb) / num_warps;
     const int q = lane & 3;
 
-    // v0.9.7 4-byte SWAR constants hoisted outside inner strip loop (-27% wg2_prep insns, 100% bit-exact)
-    const Word swar_add4 = (128u - Word(la.r_uni.threshold)) * 0x01010101u;
-    const Word swar_rep4 = (Word(la.r_uni.strip) | 1u) * 0x01010101u;
+    // v0.9.9 zero-bound 4-byte SWAR constants hoisted to uniform registers outside inner loop
+    const Word swar_thr_lo = __shfl_sync(0xffffffffu, Word(la.r_uni.threshold) * 0x00000101u, 0);
+    const Word swar_thr_hi = __shfl_sync(0xffffffffu, Word(la.r_uni.threshold) * 0x01010000u, 0);
+    const Word swar_rep4 = __shfl_sync(0xffffffffu, (Word(la.r_uni.strip) | 1u) * 0x01010101u, 0);
 
 #pragma unroll 1
     for (int cur = w_beg; cur < w_end; ) {
@@ -753,14 +756,13 @@ __device__ __forceinline__ void wg2_prep_one_strip_lds128(
             Word foff = Word(col0_base + (lane >> 2)) * 32u + Word(q * 4);
             auto finish_quad_e = [&](unsigned short e0, bool st0, unsigned short e1, bool st1) __attribute__((always_inline)) -> Word {
                 const Word quad = __byte_perm(Word(e0), Word(e1), 0x5410u);
-                const Word mags = quad & 0x7f7f7f7fu;
-                Word ge4;
-                asm("prmt.b32 %0,%1,0,0xba98;" : "=r"(ge4) : "r"(mags + swar_add4));
-                const Word smask = (st0 ? 0x0000ffffu : 0u) | (st1 ? 0xffff0000u : 0u);
-                const Word mask4 = (~ge4) & smask;
+                const Word cm = (st0 ? swar_thr_lo : 0u) | (st1 ? swar_thr_hi : 0u);
+                const Word diff = (quad | 0x80808080u) - cm;
+                Word keep4;
+                asm("prmt.b32 %0,%1,0,0xba98;" : "=r"(keep4) : "r"(diff));
                 const Word repl4 = (quad & 0x87878787u) | swar_rep4;
                 Word out4;
-                asm("lop3.b32 %0,%1,%2,%3,0xd8;" : "=r"(out4) : "r"(quad), "r"(repl4), "r"(mask4));
+                asm("lop3.b32 %0,%1,%2,%3,0xd8;" : "=r"(out4) : "r"(repl4), "r"(quad), "r"(keep4));
                 return out4;
             };
             auto do_quad = [&](int col_g, Word& out_r0, Word& out_r1) __attribute__((always_inline)) {
@@ -781,11 +783,11 @@ __device__ __forceinline__ void wg2_prep_one_strip_lds128(
                     const float2 ar0 = analytic_fast::g_arow_a[unsigned(col_g >> 1) + unsigned(q)];
                     const float lo0 = __fmaf_rn(v0, la.r_uni.beta, ar0.x), hi0 = __fmaf_rn(v1, la.r_uni.beta, ar0.y);
                     const Word fb0 = __shfl_sync(0xffffffffu, __float_as_uint(lo0), lane & ~1);
-                    st0a = ((fb0 >> 8) & 127u) < 112;
+                    st0a = ((~fb0) & 0x7000u) != 0u;
                     asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(e0a) : "f"(hi0), "f"(lo0));
                     const float lo1 = __fmaf_rn(v2, la.r_uni.beta, ar0.x), hi1 = __fmaf_rn(v3, la.r_uni.beta, ar0.y);
                     const Word fb1 = __shfl_sync(0xffffffffu, __float_as_uint(lo1), lane & ~1);
-                    st1a = ((fb1 >> 8) & 127u) < 112;
+                    st1a = ((~fb1) & 0x7000u) != 0u;
                     asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(e1a) : "f"(hi1), "f"(lo1));
                 }
                 {
@@ -800,11 +802,11 @@ __device__ __forceinline__ void wg2_prep_one_strip_lds128(
                     const float2 ar1 = analytic_fast::g_arow_a[unsigned((col_g + 8) >> 1) + unsigned(q)];
                     const float lo0 = __fmaf_rn(v0, la.r_uni.beta, ar1.x), hi0 = __fmaf_rn(v1, la.r_uni.beta, ar1.y);
                     const Word fb0 = __shfl_sync(0xffffffffu, __float_as_uint(lo0), lane & ~1);
-                    st0b = ((fb0 >> 8) & 127u) < 112;
+                    st0b = ((~fb0) & 0x7000u) != 0u;
                     asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(e0b) : "f"(hi0), "f"(lo0));
                     const float lo1 = __fmaf_rn(v2, la.r_uni.beta, ar1.x), hi1 = __fmaf_rn(v3, la.r_uni.beta, ar1.y);
                     const Word fb1 = __shfl_sync(0xffffffffu, __float_as_uint(lo1), lane & ~1);
-                    st1b = ((fb1 >> 8) & 127u) < 112;
+                    st1b = ((~fb1) & 0x7000u) != 0u;
                     asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(e1b) : "f"(hi1), "f"(lo1));
                 }
                 out_r0 = finish_quad_e(e0a, st0a, e0b, st0b);
@@ -852,11 +854,6 @@ __device__ __forceinline__ void l2b_warp8_producer_1d_impl(
         rbar[q] = shared_address(ready + q);
         ebar[q] = shared_address(empty + q);
     }
-    const int dr = grid / la.gn;
-    const int dc = grid - dr * la.gn;
-    const int r_init = cta / la.gn;
-    const int c_init = cta - r_init * la.gn;
-
     const Word* ready_buf = la.sync_buf;
     Word* done_buf = la.sync_buf + 128;
     int p_phase = 1;
@@ -870,7 +867,7 @@ __device__ __forceinline__ void l2b_warp8_producer_1d_impl(
             asm volatile("nanosleep.u32 %0;" :: "r"(ns));
             if (ns < 4096u) ns <<= 1;
         }
-        (void)l2b_ld_acq_u32(rp);
+        while (l2b_ld_acq_u32(rp) < need) {}
         const int slot_gm0 = slot * la.gm_step;
 #pragma unroll 1
         for (int u = 0; u < la.tiles_per_sm; ++u) {
@@ -972,6 +969,7 @@ __global__ __launch_bounds__(384, 1) void scan_wide_l2b_s2_zb_lds128(
                 }
             }
         }
+        asm volatile("exit;" ::: "memory");
         return;
     }
 
@@ -1106,6 +1104,7 @@ __global__ __launch_bounds__(384, 1) void scan_wide_l2b_s3_zb_lds128(
                 }
             }
         }
+        asm volatile("exit;" ::: "memory");
         return;
     }
 
@@ -1213,7 +1212,7 @@ __device__ __forceinline__ void l2b_warp8_producer_2d_impl(
             asm volatile("nanosleep.u32 %0;" :: "r"(ns));
             if (ns < 4096u) ns <<= 1;
         }
-        (void)l2b_ld_acq_u32(rp);
+        while (l2b_ld_acq_u32(rp) < need) {}
         const int slot_y0 = slot * la.gm_step * a_tile_y;
 #pragma unroll 1
         for (int u = 0; u < la.tiles_per_sm; ++u) {
@@ -1318,6 +1317,7 @@ __global__ __launch_bounds__(384, 1) void scan_wide_l2b_s2_zb_lds128_2d(
                 }
             }
         }
+        asm volatile("exit;" ::: "memory");
         return;
     }
 
@@ -1420,6 +1420,7 @@ __global__ __launch_bounds__(384, 1) void scan_wide_l2b_s3_zb_lds128_2d(
                 }
             }
         }
+        asm volatile("exit;" ::: "memory");
         return;
     }
 

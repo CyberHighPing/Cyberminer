@@ -19,7 +19,7 @@ from blake3 import blake3
 import host_miner as host
 from cuda_worker import normalize_operand_mode
 from host_math import b200_mm
-from lottery import fold_cells, jackpot_key, meets_bound, ticket_digest
+from lottery import encode_compact_target_ceil, fold_cells, jackpot_key, meets_bound, ticket_digest
 from native_job import (XOF_DOMAIN, analytic_row_bytes, analytic_slice, derive,
                         encode_global_rows, load_roots, read_control, source_chunk)
 from sparse_tickets import verified_records
@@ -187,6 +187,16 @@ def read_plain_file(path, limit, declared_size=None):
     return raw,hashlib.sha256(raw).hexdigest()
 
 
+def _verify_v4_proof(pm, header, proof, share_target=None):
+    if share_target is None:
+        return pm.verify_plain_proof_for_cert_version(4, header, proof)
+    nbits_override = encode_compact_target_ceil(share_target)
+    try:
+        return pm.verify_plain_proof_for_cert_version(4, header, proof, nbits_override=nbits_override)
+    except TypeError as exc:
+        raise ValueError("the supplied pearl_mining verifier lacks nbits_override support for pool targets") from exc
+
+
 def verify_candidate(pm, header, plan, roots, tile, location, fold, digest, raw, timings, *, full_directory=None, operand_mode="stock"):
     """Use the same exact verification for newly generated and already transferred bytes."""
     row,col,openings=location
@@ -194,7 +204,7 @@ def verify_candidate(pm, header, plan, roots, tile, location, fold, digest, raw,
         source_rows=check_openings(raw,plan,roots,openings,operand_mode=operand_mode)
     with timed(timings,"official_decode_verify_s"):
         proof=pm.PlainProofV4.from_base64(base64.b64encode(raw).decode("ascii"))
-        valid,detail=pm.verify_plain_proof_for_cert_version(4,header,proof)
+        valid,detail=_verify_v4_proof(pm,header,proof,plan.share_target)
     if not valid:
         if str(detail)=="The jackpot is not admissible":
             return False
@@ -209,7 +219,7 @@ def verify_candidate(pm, header, plan, roots, tile, location, fold, digest, raw,
         if base64.b64decode(serialized,validate=True)!=raw:
             raise ValueError("official serialization changed the candidate proof")
         replay=pm.PlainProofV4.from_base64(serialized)
-        valid,detail=pm.verify_plain_proof_for_cert_version(4,header,replay)
+        valid,detail=_verify_v4_proof(pm,header,replay,plan.share_target)
         if not valid:
             raise ValueError(f"independent official serialized replay failed: {detail}")
     return True
@@ -272,7 +282,7 @@ def external_proof(program, directory, tile, out, limit, *, env=None, timeout=60
     return data,sha
 
 
-def prove_candidates(plan,roots,hits_file,directory,program,native_dir,*,full_reference=False,env=None,prover_env=None,operand_mode=None):
+def prove_candidates(plan,roots,hits_file,directory,program,native_dir,*,full_reference=False,env=None,prover_env=None,operand_mode=None,device=None):
     effective_env=env if env is not None else prover_env
     mode=normalize_operand_mode(operand_mode if operand_mode is not None else ((effective_env or os.environ).get("PEARL_OPERAND_MODE") or (effective_env or os.environ).get("PEARL_ABLATION_MODE")))
     meta=plan.meta(roots)
@@ -289,7 +299,7 @@ def prove_candidates(plan,roots,hits_file,directory,program,native_dir,*,full_re
         checked+=1
         with tempfile.TemporaryDirectory(prefix=".gpu-proof-",dir=directory) as tmp:
             started=time.monotonic()
-            raw,sha=external_proof(program,directory,tile,Path(tmp)/"candidate.plain.bin",max_proof_bytes(plan,openings),env=effective_env)
+            raw,sha=external_proof(program,directory,tile,Path(tmp)/"candidate.plain.bin",max_proof_bytes(plan,openings),env=effective_env,device=device)
             build_s+=time.monotonic()-started
         if not verify_candidate(pm,header,plan,roots,tile,location,fold,digest,raw,timings,
                                 full_directory=directory if full_reference else None,operand_mode=mode):
